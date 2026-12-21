@@ -94,8 +94,7 @@ jobs:
               out/meta.json > exp/meta.json
             (cd exp && zip -9 "../LAB-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
           }
-          variant chunk "DM_VK_CHUNK=150 DM_VK_CHUNK_PASS=150 DM_VK_PUSH_DELTA=1"
-          variant direct "MBSHIM_DIRECT=1"
+                    variant astc "VKBRIDGE_BC_TRANSCODE=1"
 
       - name: Publish
         run: |
