@@ -1,0 +1,104 @@
+name: Lab builds
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/lab.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+    steps:
+      - name: Load stable recipe
+        run: |
+          git clone --depth 1 "https://github.com/$STABLE.git" stable
+          get() {
+            NAME="$1" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              stable/.github/workflows/build.yml > "$2"
+            test -s "$2" || { echo "Step not found in stable repo: $1"; exit 1; }
+          }
+          get "Get latest MaliBridge" s1.sh
+          get "Build MaliBridge layer" s2.sh
+          get "Write shim" s3.sh
+          get "Add placed maps" s4.sh
+          get "Build shim and zip" s5.sh
+
+      - name: Get latest MaliBridge
+        run: bash -e s1.sh
+
+      - name: Build MaliBridge layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+
+      - name: Add switches
+        run: |
+          cat > lab.py <<'EOF'
+          s = open("shim.cpp").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+          a = "static int closeDevice(hw_device_t*) { return 0; }"
+          rep(a, r'''
+          #ifndef MB_ENV
+          #define MB_ENV ""
+          #endif
+          static void applyEnv() {
+            char buf[] = MB_ENV;
+            char* save = nullptr;
+            for (char* k = strtok_r(buf, " ", &save); k; k = strtok_r(nullptr, " ", &save)) {
+              char* v = strchr(k, '=');
+              if (!v) continue;
+              *v++ = 0;
+              setenv(k, v, 1);
+              LOG("env %s=%s", k, v);
+            }
+          }
+          ''' + a)
+          a = 'if (!id || !eq(id, "vk0")) return -ENOENT;'
+          rep(a, a + "\n  applyEnv();")
+          a = 'const char* name = "libVkLayer_malibridge_compat.so";'
+          rep(a, 'if (getenv("MBSHIM_DIRECT")) { layerGIPA = nextGIPA; layerGDPA = nextGDPA; '
+                 'LOG("direct mode"); return true; }\n  ' + a)
+          s = "#include <stdlib.h>\n" + s
+          open("shim.cpp", "w").write(s)
+          EOF
+          python3 lab.py
+
+      - name: Build base
+        run: |
+          bash -e s5.sh
+          rm -f MaliBridge-*.zip
+
+      - name: Build experiments
+        run: |
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          HEADER=$(find "$PWD/mb" -path '*/vulkan/vk_layer.h' | head -n 1)
+          variant() {
+            rm -rf exp
+            cp -r out exp
+            "$BIN/clang++" --target=aarch64-linux-android26 -std=c++17 -O2 -fPIC -shared \
+              -fvisibility=hidden -static-libstdc++ -Wl,-z,max-page-size=16384 \
+              -Wl,-soname,libvulkan_malibridge.so -I"$(dirname "$(dirname "$HEADER")")" \
+              "-DMB_ENV=\"$2\"" shim.cpp -o exp/libvulkan_malibridge.so -llog -ldl
+            "$BIN/llvm-strip" --strip-unneeded exp/libvulkan_malibridge.so
+            jq --arg n "LAB-$1-b$GITHUB_RUN_NUMBER" '.name=$n | .driverVersion=$n' \
+              out/meta.json > exp/meta.json
+            (cd exp && zip -9 "../LAB-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
+          }
+          variant chunk "DM_VK_CHUNK=150 DM_VK_CHUNK_PASS=150 DM_VK_PUSH_DELTA=1"
+          variant direct "MBSHIM_DIRECT=1"
+
+      - name: Publish
+        run: |
+          gh release create "lab-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "Lab build $GITHUB_RUN_NUMBER" \
+            --notes "Experimental, may crash. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
