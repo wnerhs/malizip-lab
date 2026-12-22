@@ -53,17 +53,32 @@ jobs:
           #include <algorithm>
           #include <atomic>
           #include <utility>
+          #include <vector>
 
           typedef VkResult (VKAPI_PTR *PFN_mbSignal)(VkQueue, uint32_t, const VkSemaphore*, VkImage, int*);
-          struct CbS { bool inPass, seen, work; VkFramebuffer fb; };
+          struct Tgt { uint32_t n; uint64_t img[10]; uint64_t depth, hash; };
+          struct CbS {
+            bool inPass, seen, work, had, readC, readD, stor, area;
+            Tgt cur;
+            VkRect2D rect;
+            uint32_t gBar, gWork, draws, kind;
+            uint64_t key, load;
+            std::vector<uint64_t> past;
+          };
           struct RpI { uint32_t n, loadB, storeB, f0; };
-          struct PassS { uint64_t n, resumed, load, store, again; };
+          struct PassS { uint64_t n, load, store; };
+          struct GapS { uint64_t n, draws, load, readC, readD, stor, area; };
+          struct ViewI { uint64_t img; uint32_t fmt; };
+          struct TmplI { bool gfx; std::vector<VkDescriptorUpdateTemplateEntry> e; };
           static std::mutex tLock;
           static std::unordered_map<VkCommandBuffer, CbS> tCb;
           static std::unordered_map<VkRenderPass, RpI> tRp;
+          static std::unordered_map<VkImageView, ViewI> tView;
+          static std::unordered_map<VkDescriptorUpdateTemplate, TmplI> tTmpl;
           static std::unordered_map<uint64_t, PassS> tPass;
-          static uint64_t bOut, bIn, bF2G, bImg, bRelax, bKeep;
-          static std::atomic<uint64_t> tFrames{0};
+          static std::unordered_map<uint64_t, GapS> tGap;
+          static uint64_t bOut, bIn, bF2G, bImg, bRelax, bKeep, tLast;
+          static std::atomic<uint64_t> tFrames{0}, dPush{0}, dTmpl{0}, dUpd{0}, dBuf{0};
 
           static bool overlapOn() {
             static bool on = []() {
@@ -73,14 +88,13 @@ jobs:
             }();
             return on;
           }
-          static uint32_t fmtBytes(VkFormat f) {
-            switch ((int)f) {
-              case 9: case 13: case 127: return 1;
-              case 16: case 70: case 76: case 124: return 2;
-              case 97: case 95: case 91: case 103: case 130: return 8;
-              case 109: case 107: return 16;
-              default: return 4;
-            }
+          static uint32_t fmtBytes(uint32_t f) {
+            auto in = [f](uint32_t a, uint32_t b) { return f >= a && f <= b; };
+            if (f == 1 || in(9, 15) || f == 127) return 1;
+            if (in(2, 8) || in(16, 22) || in(70, 76) || f == 124) return 2;
+            if (in(91, 97) || in(101, 103) || f == 130) return 8;
+            if (in(107, 109)) return 16;
+            return 4;
           }
           template <class CI> static void noteRp(VkRenderPass rp, const CI* ci) {
             RpI r{};
@@ -88,49 +102,114 @@ jobs:
             for (uint32_t i = 0; i < ci->attachmentCount; i++) {
               auto& t = ci->pAttachments[i];
               if (!i) r.f0 = (uint32_t)t.format;
-              if (t.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) r.loadB += fmtBytes(t.format);
-              if (t.storeOp == VK_ATTACHMENT_STORE_OP_STORE) r.storeB += fmtBytes(t.format);
+              if (t.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) r.loadB += fmtBytes((uint32_t)t.format);
+              if (t.storeOp == VK_ATTACHMENT_STORE_OP_STORE) r.storeB += fmtBytes((uint32_t)t.format);
             }
             std::lock_guard<std::mutex> g(tLock);
             tRp[rp] = r;
           }
-          static void addPass(CbS& s, VkFramebuffer fb, VkExtent2D e, const RpI& r) {
-            uint64_t px = (uint64_t)e.width * e.height;
-            uint64_t key = ((uint64_t)(e.width & 0xffff) << 40) | ((uint64_t)(e.height & 0xffff) << 24) |
-                           ((uint64_t)(r.f0 & 0xffff) << 8) | (r.n & 0xff);
-            PassS& p = tPass[key];
-            p.n++;
-            p.load += px * r.loadB;
-            p.store += px * r.storeB;
-            if (fb && fb == s.fb && r.loadB) { p.resumed++; p.again += px * r.loadB; }
-            s.fb = fb;
-            s.inPass = true;
+
+          // 0 first in the command buffer, 1 same targets as the last pass of another one,
+          // 2 same targets and nothing between, 3 only barriers between, 4 work between,
+          // 5 back to earlier targets, 6 shares some targets, 7 new targets
+          static uint32_t passKind(const CbS& s, const Tgt& t) {
+            if (!s.had) return t.hash == tLast ? 1 : 0;
+            if (t.hash == s.cur.hash) return s.gWork ? 4 : s.gBar ? 3 : 2;
+            if (std::find(s.past.begin(), s.past.end(), t.hash) != s.past.end()) return 5;
+            for (uint32_t i = 0; i < t.n; i++)
+              for (uint32_t j = 0; j < s.cur.n; j++)
+                if (t.img[i] && t.img[i] == s.cur.img[j]) return 6;
+            return 7;
           }
+          static void addPass(CbS& s, const Tgt& t, const VkRect2D& a, const RpI& r) {
+            uint64_t px = (uint64_t)a.extent.width * a.extent.height;
+            s.key = ((uint64_t)(a.extent.width & 0xffff) << 40) | ((uint64_t)(a.extent.height & 0xffff) << 24) |
+                    ((uint64_t)(r.f0 & 0xffff) << 8) | (r.n & 0xff);
+            s.load = px * r.loadB;
+            PassS& p = tPass[s.key];
+            p.n++;
+            p.load += s.load;
+            p.store += px * r.storeB;
+            s.kind = passKind(s, t);
+            bool same = s.kind >= 2 && s.kind <= 4;
+            s.area = same && (a.offset.x != s.rect.offset.x || a.offset.y != s.rect.offset.y ||
+                              a.extent.width != s.rect.extent.width || a.extent.height != s.rect.extent.height);
+            if (!same) {
+              s.readC = s.readD = s.stor = false;
+              s.past.push_back(t.hash);
+            }
+            s.cur = t;
+            s.rect = a;
+            s.draws = 0;
+            s.had = s.inPass = true;
+          }
+          static void endPass(CbS& s) {
+            if (s.inPass && s.had) {
+              GapS& g = tGap[(s.key << 3) | s.kind];
+              g.n++;
+              g.draws += s.draws;
+              g.load += s.load;
+              g.readC += s.readC;
+              g.readD += s.readD;
+              g.stor += s.stor;
+              g.area += s.area;
+              tLast = s.cur.hash;
+            }
+            s.inPass = s.readC = s.readD = s.stor = false;
+            s.gBar = s.gWork = s.draws = 0;
+          }
+
           static void passReport() {
             uint64_t f = tFrames.exchange(0);
             double d = f ? (double)f : 1.0;
+            const double M = 1048576.0;
+            static const char* const kn[8] = {"first in buffer", "same, other buffer", "same, nothing between",
+              "same, barriers between", "same, work between", "back to earlier", "shares targets", "new targets"};
             PassS t{};
             std::vector<std::pair<uint64_t, PassS>> v(tPass.begin(), tPass.end());
-            for (auto& e : v) {
-              t.n += e.second.n; t.resumed += e.second.resumed;
-              t.load += e.second.load; t.store += e.second.store; t.again += e.second.again;
-            }
-            const double M = 1048576.0;
-            LOG("pass: %llu frames; per frame: passes %.1f, resumed %.1f, load %.0f MiB, store %.0f MiB, reloaded by resumes %.0f MiB",
-                (unsigned long long)f, t.n / d, t.resumed / d, t.load / d / M, t.store / d / M, t.again / d / M);
+            for (auto& e : v) { t.n += e.second.n; t.load += e.second.load; t.store += e.second.store; }
+            LOG("pass: %llu frames; per frame: passes %.1f, load %.0f MiB, store %.0f MiB; descriptor calls: push %.0f, template %.0f, update %.0f, buffer %.0f",
+                (unsigned long long)f, t.n / d, t.load / d / M, t.store / d / M,
+                dPush.exchange(0) / d, dTmpl.exchange(0) / d, dUpd.exchange(0) / d, dBuf.exchange(0) / d);
             LOG("pass: barriers per frame: outside %.1f, inside %.1f, fragment-to-geometry %.1f, with images %.1f, relaxed %.1f, compute part kept %.1f",
                 bOut / d, bIn / d, bF2G / d, bImg / d, bRelax / d, bKeep / d);
             std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, PassS>& x, const std::pair<uint64_t, PassS>& y) {
               return x.second.load + x.second.store > y.second.load + y.second.store;
             });
-            for (size_t i = 0; i < v.size() && i < 10; i++) {
+            for (size_t i = 0; i < v.size() && i < 6; i++) {
               uint64_t k = v[i].first;
               PassS& p = v[i].second;
-              LOG("pass: top %ux%u fmt %u att %u: passes %.1f, resumed %.1f, load %.0f MiB, store %.0f MiB",
+              LOG("pass: top %ux%u fmt %u att %u: passes %.1f, load %.0f MiB, store %.0f MiB",
                   (unsigned)((k >> 40) & 0xffff), (unsigned)((k >> 24) & 0xffff), (unsigned)((k >> 8) & 0xffff),
-                  (unsigned)(k & 0xff), p.n / d, p.resumed / d, p.load / d / M, p.store / d / M);
+                  (unsigned)(k & 0xff), p.n / d, p.load / d / M, p.store / d / M);
+            }
+            GapS sum[8]{};
+            std::vector<std::pair<uint64_t, GapS>> w(tGap.begin(), tGap.end());
+            for (auto& e : w) {
+              GapS& a = sum[e.first & 7];
+              GapS& b = e.second;
+              a.n += b.n; a.draws += b.draws; a.load += b.load; a.readC += b.readC;
+              a.readD += b.readD; a.stor += b.stor; a.area += b.area;
+            }
+            for (int i = 0; i < 8; i++) {
+              GapS& a = sum[i];
+              if (!a.n) continue;
+              LOG("pass: gap [%s]: passes %.1f, draws %.1f, load %.0f MiB, reads own color %.1f, own depth %.1f, storage %.1f, other area %.1f",
+                  kn[i], a.n / d, a.draws / d, a.load / d / M, a.readC / d, a.readD / d, a.stor / d, a.area / d);
+            }
+            std::sort(w.begin(), w.end(), [](const std::pair<uint64_t, GapS>& x, const std::pair<uint64_t, GapS>& y) {
+              return x.second.load > y.second.load;
+            });
+            for (size_t i = 0; i < w.size() && i < 10; i++) {
+              uint64_t k = w[i].first >> 3;
+              GapS& a = w[i].second;
+              LOG("pass: gap %ux%u fmt %u att %u [%s]: passes %.1f, draws %.1f, load %.0f MiB, reads own color %.1f, own depth %.1f, storage %.1f, other area %.1f",
+                  (unsigned)((k >> 40) & 0xffff), (unsigned)((k >> 24) & 0xffff), (unsigned)((k >> 8) & 0xffff),
+                  (unsigned)(k & 0xff), kn[w[i].first & 7], a.n / d, a.draws / d, a.load / d / M,
+                  a.readC / d, a.readD / d, a.stor / d, a.area / d);
             }
             tPass.clear();
+            tGap.clear();
             bOut = bIn = bF2G = bImg = bRelax = bKeep = 0;
           }
 
@@ -157,6 +236,7 @@ jobs:
             CbS& s = tCb[cb];
             if (s.inPass) { bIn++; return 0; }
             bOut++;
+            s.gBar++;
             static uint64_t total;
             if (++total % 40000 == 0) passReport();
             bool f2g = (src & (S_ALL | S_GFX | S_FRAG)) && (dst & (S_ALL | S_GFX | S_GEOM));
@@ -180,6 +260,12 @@ jobs:
           static PFN_vkCmdBeginRenderPass nBegin1;
           static PFN_vkCmdBeginRenderPass2 nBegin2;
           static PFN_vkCmdBeginRendering nBeginDyn;
+          static PFN_vkCreateImageView nView;
+          static PFN_vkCmdPushDescriptorSetKHR nPush;
+          static PFN_vkCreateDescriptorUpdateTemplate nMkTmpl;
+          static PFN_vkCmdPushDescriptorSetWithTemplateKHR nPushT;
+          static PFN_vkUpdateDescriptorSets nUpd;
+          static PFN_vkUpdateDescriptorSetWithTemplate nUpdT;
           static PFN_mbSignal nSig;
 
           static VKAPI_ATTR void VKAPI_CALL tBar1(VkCommandBuffer cb, VkPipelineStageFlags src,
@@ -253,9 +339,20 @@ jobs:
             if (r == VK_SUCCESS) noteRp(*out, ci);
             return r;
           }
+          static VKAPI_ATTR VkResult VKAPI_CALL tMkView(VkDevice d, const VkImageViewCreateInfo* ci,
+              const VkAllocationCallbacks* a, VkImageView* out) {
+            VkResult r = nView(d, ci, a, out);
+            if (r == VK_SUCCESS) {
+              std::lock_guard<std::mutex> g(tLock);
+              tView[*out] = ViewI{(uint64_t)ci->image, (uint32_t)ci->format};
+            }
+            return r;
+          }
           static void noteBegin(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi) {
             std::lock_guard<std::mutex> g(tLock);
-            addPass(tCb[cb], bi->framebuffer, bi->renderArea.extent, tRp[bi->renderPass]);
+            Tgt t{};
+            t.hash = (uint64_t)bi->framebuffer;
+            addPass(tCb[cb], t, bi->renderArea, tRp[bi->renderPass]);
           }
           static VKAPI_ATTR void VKAPI_CALL tBegin1(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi,
               VkSubpassContents c) {
@@ -268,18 +365,28 @@ jobs:
             nBegin2(cb, bi, si);
           }
           static VKAPI_ATTR void VKAPI_CALL tBeginDyn(VkCommandBuffer cb, const VkRenderingInfo* ri) {
-            RpI r{};
-            auto add = [&](const VkRenderingAttachmentInfo* t) {
-              if (!t || !t->imageView) return;
-              r.n++;
-              if (t->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) r.loadB += 4;
-              if (t->storeOp == VK_ATTACHMENT_STORE_OP_STORE) r.storeB += 4;
-            };
-            for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) add(&ri->pColorAttachments[i]);
-            add(ri->pDepthAttachment);
             {
               std::lock_guard<std::mutex> g(tLock);
-              addPass(tCb[cb], VK_NULL_HANDLE, ri->renderArea.extent, r);
+              RpI r{};
+              Tgt t{};
+              t.hash = 1469598103934665603ull;
+              auto add = [&](const VkRenderingAttachmentInfo* x, bool depth) {
+                uint64_t h = x ? (uint64_t)x->imageView : 0;
+                t.hash = (t.hash ^ h) * 1099511628211ull;
+                if (!h) return;
+                ViewI vi{};
+                auto it = tView.find(x->imageView);
+                if (it != tView.end()) vi = it->second;
+                if (!r.n) r.f0 = vi.fmt;
+                r.n++;
+                if (x->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) r.loadB += fmtBytes(vi.fmt);
+                if (x->storeOp == VK_ATTACHMENT_STORE_OP_STORE) r.storeB += fmtBytes(vi.fmt);
+                if (t.n < 10) t.img[t.n++] = vi.img;
+                if (depth) t.depth = vi.img;
+              };
+              for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) add(&ri->pColorAttachments[i], false);
+              add(ri->pDepthAttachment, true);
+              addPass(tCb[cb], t, ri->renderArea, r);
             }
             nBeginDyn(cb, ri);
           }
@@ -288,7 +395,88 @@ jobs:
             return nSig(q, n, s, i, fd);
           }
 
-          // Kind 0 marks compute or transfer work, kind 1 ends a render pass.
+          // Does a draw read an image that is also a target of its pass?
+          static void noteDesc(CbS& s, VkDescriptorType t, const VkDescriptorImageInfo* i) {
+            if (t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) s.stor = true;
+            if (t != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && t != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                t != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && t != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) return;
+            if (!i || !i->imageView) return;
+            auto it = tView.find(i->imageView);
+            if (it == tView.end() || !it->second.img) return;
+            uint64_t img = it->second.img;
+            if (img == s.cur.depth) { s.readD = true; return; }
+            for (uint32_t k = 0; k < s.cur.n; k++) if (s.cur.img[k] == img) s.readC = true;
+          }
+          static void noteWrites(VkCommandBuffer cb, uint32_t n, const VkWriteDescriptorSet* w) {
+            std::lock_guard<std::mutex> g(tLock);
+            CbS& s = tCb[cb];
+            for (uint32_t i = 0; i < n; i++)
+              for (uint32_t j = 0; j < w[i].descriptorCount; j++)
+                noteDesc(s, w[i].descriptorType, w[i].pImageInfo ? &w[i].pImageInfo[j] : nullptr);
+          }
+          static void noteTmpl(VkCommandBuffer cb, VkDescriptorUpdateTemplate t, const void* data) {
+            std::lock_guard<std::mutex> g(tLock);
+            auto it = tTmpl.find(t);
+            if (it == tTmpl.end() || !it->second.gfx) return;
+            CbS& s = tCb[cb];
+            for (auto& e : it->second.e)
+              for (uint32_t j = 0; j < e.descriptorCount; j++)
+                noteDesc(s, e.descriptorType,
+                         (const VkDescriptorImageInfo*)((const char*)data + e.offset + j * e.stride));
+          }
+          static VKAPI_ATTR void VKAPI_CALL tPush(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l,
+              uint32_t set, uint32_t n, const VkWriteDescriptorSet* w) {
+            dPush++;
+            if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) noteWrites(cb, n, w);
+            nPush(cb, bp, l, set, n, w);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tMkTmpl(VkDevice d, const VkDescriptorUpdateTemplateCreateInfo* ci,
+              const VkAllocationCallbacks* a, VkDescriptorUpdateTemplate* out) {
+            VkResult r = nMkTmpl(d, ci, a, out);
+            if (r == VK_SUCCESS) {
+              TmplI t;
+              t.gfx = ci->pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS;
+              t.e.assign(ci->pDescriptorUpdateEntries, ci->pDescriptorUpdateEntries + ci->descriptorUpdateEntryCount);
+              std::lock_guard<std::mutex> g(tLock);
+              tTmpl[*out] = t;
+            }
+            return r;
+          }
+          static VKAPI_ATTR void VKAPI_CALL tPushT(VkCommandBuffer cb, VkDescriptorUpdateTemplate t,
+              VkPipelineLayout l, uint32_t set, const void* data) {
+            dTmpl++;
+            noteTmpl(cb, t, data);
+            nPushT(cb, t, l, set, data);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tUpd(VkDevice d, uint32_t n, const VkWriteDescriptorSet* w,
+              uint32_t cn, const VkCopyDescriptorSet* c) {
+            dUpd++;
+            nUpd(d, n, w, cn, c);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tUpdT(VkDevice d, VkDescriptorSet s, VkDescriptorUpdateTemplate t,
+              const void* data) {
+            dUpd++;
+            nUpdT(d, s, t, data);
+          }
+          #ifdef VK_KHR_maintenance6
+          static PFN_vkCmdPushDescriptorSet2KHR nPush2;
+          static PFN_vkCmdPushDescriptorSetWithTemplate2KHR nPushT2;
+          static VKAPI_ATTR void VKAPI_CALL tPush2(VkCommandBuffer cb, const VkPushDescriptorSetInfoKHR* i) {
+            dPush++;
+            if (i->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+              noteWrites(cb, i->descriptorWriteCount, i->pDescriptorWrites);
+            nPush2(cb, i);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tPushT2(VkCommandBuffer cb,
+              const VkPushDescriptorSetWithTemplateInfoKHR* i) {
+            dTmpl++;
+            noteTmpl(cb, i->descriptorUpdateTemplate, i->pData);
+            nPushT2(cb, i);
+          }
+          #endif
+
+          // Kind 0: compute or transfer work, 1: end of a pass, 2: draw, 3: descriptor buffer
           template <int Kind, int Id, class F> struct Tap;
           template <int Kind, int Id, class... A> struct Tap<Kind, Id, void (VKAPI_PTR*)(VkCommandBuffer, A...)> {
             static inline void (VKAPI_PTR* next)(VkCommandBuffer, A...) = nullptr;
@@ -296,7 +484,10 @@ jobs:
               {
                 std::lock_guard<std::mutex> g(tLock);
                 CbS& s = tCb[cb];
-                if (Kind) s.inPass = false; else s.work = true;
+                if (Kind == 0) { s.work = true; s.gWork++; }
+                if (Kind == 1) endPass(s);
+                if (Kind == 2) s.draws++;
+                if (Kind == 3) dBuf++;
               }
               next(cb, a...);
             }
@@ -314,15 +505,38 @@ jobs:
             HK("vkCreateRenderPass", nRp1, tRp1)
             HK("vkCreateRenderPass2", nRp2, tRp2)
             HK("vkCreateRenderPass2KHR", nRp2, tRp2)
+            HK("vkCreateImageView", nView, tMkView)
             HK("vkCmdBeginRenderPass", nBegin1, tBegin1)
             HK("vkCmdBeginRenderPass2", nBegin2, tBegin2)
             HK("vkCmdBeginRenderPass2KHR", nBegin2, tBegin2)
             HK("vkCmdBeginRendering", nBeginDyn, tBeginDyn)
             HK("vkCmdBeginRenderingKHR", nBeginDyn, tBeginDyn)
+            HK("vkCmdPushDescriptorSet", nPush, tPush)
+            HK("vkCmdPushDescriptorSetKHR", nPush, tPush)
+            HK("vkCreateDescriptorUpdateTemplate", nMkTmpl, tMkTmpl)
+            HK("vkCreateDescriptorUpdateTemplateKHR", nMkTmpl, tMkTmpl)
+            HK("vkCmdPushDescriptorSetWithTemplate", nPushT, tPushT)
+            HK("vkCmdPushDescriptorSetWithTemplateKHR", nPushT, tPushT)
+            HK("vkUpdateDescriptorSets", nUpd, tUpd)
+            HK("vkUpdateDescriptorSetWithTemplate", nUpdT, tUpdT)
+            HK("vkUpdateDescriptorSetWithTemplateKHR", nUpdT, tUpdT)
+          #ifdef VK_KHR_maintenance6
+            HK("vkCmdPushDescriptorSet2", nPush2, tPush2)
+            HK("vkCmdPushDescriptorSet2KHR", nPush2, tPush2)
+            HK("vkCmdPushDescriptorSetWithTemplate2", nPushT2, tPushT2)
+            HK("vkCmdPushDescriptorSetWithTemplate2KHR", nPushT2, tPushT2)
+          #endif
             HK("vkQueueSignalReleaseImageANDROID", nSig, tSig)
             TAP(1, vkCmdEndRenderPass)
             TAP(1, vkCmdEndRenderPass2)
             TAP(1, vkCmdEndRendering)
+            TAP(2, vkCmdDraw)
+            TAP(2, vkCmdDrawIndexed)
+            TAP(2, vkCmdDrawIndirect)
+            TAP(2, vkCmdDrawIndexedIndirect)
+            TAP(2, vkCmdDrawIndirectCount)
+            TAP(2, vkCmdDrawIndexedIndirectCount)
+            TAP(3, vkCmdSetDescriptorBufferOffsetsEXT)
             TAP(0, vkCmdDispatch)
             TAP(0, vkCmdDispatchIndirect)
             TAP(0, vkCmdDispatchBase)
@@ -410,8 +624,7 @@ jobs:
               out/meta.json > exp/meta.json
             (cd exp && zip -9 "../LAB-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
           }
-          variant passlog ""
-          variant overlap "MBSHIM_OVERLAP=1"
+          variant gap "MBSHIM_OVERLAP=1"
 
       - name: Publish
         run: |
