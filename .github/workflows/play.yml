@@ -1,0 +1,88 @@
+name: Play build
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/play.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: labrepo
+
+      - name: Load recipes
+        run: |
+          take() {
+            NAME="$1" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              labrepo/.github/workflows/lab.yml > "$2"
+            test -s "$2" || { echo "Step not found in lab.yml: $1"; exit 1; }
+          }
+          take "Load stable recipe" l1.sh
+          take "Add overlap and merge" l2.sh
+          take "Add switches" l3.sh
+          take "Build base" l4.sh
+          take "Build experiments" l5.sh
+          bash -e l1.sh
+
+      - name: Get latest MaliBridge
+        run: bash -e s1.sh
+
+      - name: Build MaliBridge layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+
+      - name: Add limit
+        run: |
+          cat > limit.py <<'EOF'
+          s = open("placed.h").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+          a = 'static bool overlapOn() { static bool v = envOn("MBSHIM_OVERLAP", "overlap"); return v; }'
+          rep(a, a + '\nstatic bool limitOn() { static bool v = envOn("MBSHIM_LIMIT", "limit"); return v; }')
+          rep("if (work && (src & (S_ALL | S_CT))) { C[cKeep]++; return 2; }",
+              "if (work && (src & (S_ALL | S_CT))) {\n"
+              "    if (limitOn()) {\n"
+              "      if (dst & S_ALL) s.work = false;\n"
+              "      return 3;\n"
+              "    }\n"
+              "    C[cKeep]++;\n"
+              "    return 2;\n"
+              "  }")
+          rep("nBar1(cb, (VkPipelineStageFlags)S_GFX, (VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,",
+              "nBar1(cb, (VkPipelineStageFlags)(act == 3 ? (S_GFX | S_CT) : S_GFX), "
+              "(VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,")
+          rep("x[0].srcStageMask = S_GFX;", "x[0].srcStageMask = act == 3 ? (S_GFX | S_CT) : S_GFX;")
+          open("placed.h", "w").write(s)
+          EOF
+          python3 limit.py
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build play versions
+        run: |
+          sed -i '/^variant [a-z]/d' l5.sh
+          echo 'variant fast "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1"' >> l5.sh
+          echo 'variant safe "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1"' >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish
+        run: |
+          gh release create "play-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "Play build $GITHUB_RUN_NUMBER" \
+            --notes "Experimental, may crash. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
