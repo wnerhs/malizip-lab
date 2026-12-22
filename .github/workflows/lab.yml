@@ -38,9 +38,9 @@ jobs:
           bash -e s3.sh
           bash -e s4.sh
 
-      - name: Add pass log and overlap
+      - name: Add overlap and merge
         run: |
-          cat > overlap.py <<'EOF'
+          cat > merge.py <<'EOF'
           s = open("shim.cpp").read()
           a = '#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__)'
           if s.count(a) == 1:
@@ -53,46 +53,75 @@ jobs:
           #include <algorithm>
           #include <atomic>
           #include <map>
-          #include <tuple>
           #include <utility>
           #include <vector>
 
           typedef VkResult (VKAPI_PTR *PFN_mbSignal)(VkQueue, uint32_t, const VkSemaphore*, VkImage, int*);
-          struct Res { uint64_t h, lo, hi; };
-          struct Tgt { uint32_t n; uint64_t img[10]; uint64_t depth, hash; };
           struct ModI { std::vector<uint32_t> rd, wr; bool ptr; };
-          struct PipeI { std::vector<uint32_t> rd, wr; bool vw, fw, ptr, known; };
-          struct Acc { std::vector<Res> rd, wr; bool ptr, unk; };
-          struct CbS {
-            bool inPass, seen, work, had, readC, readD;
-            Tgt cur;
-            uint32_t gBar, gWork, draws, vw, fw, kind;
-            uint64_t key, load;
-            VkPipeline pipe;
-            Acc now, prev;
-            std::map<uint64_t, Res> bound;
-            std::vector<uint64_t> past;
-          };
-          struct GapS { uint64_t n, draws, load, readC, readD, vw, fw, none, indep, after, war, ptr, unk, size; };
-          struct ViewI { uint64_t img; uint32_t fmt; };
+          struct PipeI { std::vector<uint32_t> rd; bool writes, known; };
+          struct ViewI { uint64_t id; uint32_t fmt; };
           struct TmplI { bool gfx; std::vector<VkDescriptorUpdateTemplateEntry> e; };
+          struct HB {
+            bool v2;
+            VkPipelineStageFlags src, dst;
+            VkDependencyFlags dep;
+            std::vector<VkMemoryBarrier> a;
+            std::vector<VkMemoryBarrier2> b;
+          };
+          struct Rend {
+            VkRenderingInfo ri;
+            VkRenderingAttachmentInfo col[8], dep, st;
+            bool hasD, hasS, ok, allLoad;
+            uint64_t sig;
+          };
+          struct Qry { VkQueryPool pool; uint32_t q; VkQueryControlFlags f; };
+          struct CbS {
+            bool logical;             // the app is inside a pass
+            bool phys;                // a dynamic pass is open in the driver
+            bool held;                // the app ended it, the driver has not been told yet
+            bool soft;                // merged into the pass before, can still be split
+            bool settled, wrote;
+            bool seen, work, openG, openC, openT;
+            uint32_t draws, nq, why;
+            uint64_t lastSig;
+            Rend r;
+            uint64_t tid[10];
+            uint32_t nt;
+            const PipeI* pipe;
+            std::vector<HB> pend, owed;
+            std::vector<Qry> later;
+            std::map<uint64_t, VkImageView> bound;
+          };
+          enum { cFrames, cPass, cMerged, cKiB, cSplit, cDropped, cOptions, cUnsettled, cWrote, cQuery, cWork,
+                 cImage, cLateW, cLateR, cOut, cRelax, cKeep, cCount };
+          static std::atomic<uint64_t> C[cCount];
+
           static std::mutex tLock;
           static std::unordered_map<VkCommandBuffer, CbS> tCb;
+          static std::unordered_map<VkImage, uint64_t> tMem;
           static std::unordered_map<VkImageView, ViewI> tView;
           static std::unordered_map<VkShaderModule, ModI> tMod;
           static std::unordered_map<VkPipeline, PipeI> tPipe;
           static std::unordered_map<VkDescriptorUpdateTemplate, TmplI> tTmpl;
-          static std::unordered_map<uint64_t, GapS> tGap;
-          static uint64_t bOut, bIn, bF2G, bImg, bRelax, bKeep, tLast;
-          static std::atomic<uint64_t> tFrames{0}, dPush{0};
 
-          static bool overlapOn() {
-            static bool on = []() {
-              bool v = getenv("MBSHIM_OVERLAP") != nullptr;
-              LOG("pass: overlap %s", v ? "on" : "off");
-              return v;
-            }();
-            return on;
+          static bool envOn(const char* n, const char* what) {
+            bool v = getenv(n) != nullptr;
+            LOG("%s %s", what, v ? "on" : "off");
+            return v;
+          }
+          static bool overlapOn() { static bool v = envOn("MBSHIM_OVERLAP", "overlap"); return v; }
+          static bool mergeOn() { static bool v = envOn("MBSHIM_MERGE", "merge"); return v; }
+
+          // Entries are never erased, so the pointer stays valid; one thread records a command buffer at a time.
+          static CbS& cs(VkCommandBuffer cb) {
+            static thread_local VkCommandBuffer lastCb = VK_NULL_HANDLE;
+            static thread_local CbS* last = nullptr;
+            if (cb != lastCb || !last) {
+              std::lock_guard<std::mutex> g(tLock);
+              last = &tCb[cb];
+              lastCb = cb;
+            }
+            return *last;
           }
           static uint32_t fmtBytes(uint32_t f) {
             auto in = [f](uint32_t a, uint32_t b) { return f >= a && f <= b; };
@@ -164,129 +193,6 @@ jobs:
             return m;
           }
 
-          // 0 first in the command buffer, 1 same targets as the last pass of another one,
-          // 2 same targets and nothing between, 3 only barriers between, 4 work between,
-          // 5 back to earlier targets, 6 shares some targets, 7 new targets
-          static uint32_t passKind(const CbS& s, const Tgt& t) {
-            if (!s.had) return t.hash == tLast ? 1 : 0;
-            if (t.hash == s.cur.hash) return s.gWork ? 4 : s.gBar ? 3 : 2;
-            if (std::find(s.past.begin(), s.past.end(), t.hash) != s.past.end()) return 5;
-            for (uint32_t i = 0; i < t.n; i++)
-              for (uint32_t j = 0; j < s.cur.n; j++)
-                if (t.img[i] && t.img[i] == s.cur.img[j]) return 6;
-            return 7;
-          }
-          static void addAcc(const CbS& s, const std::vector<uint32_t>& keys, std::vector<Res>& out) {
-            for (uint32_t k : keys)
-              for (auto it = s.bound.lower_bound((uint64_t)k << 24);
-                   it != s.bound.end() && (it->first >> 24) == k; ++it)
-                if (it->second.h) out.push_back(it->second);
-          }
-          static void noteDraw(CbS& s) {
-            s.draws++;
-            auto it = tPipe.find(s.pipe);
-            if (it == tPipe.end() || !it->second.known) { s.now.unk = true; return; }
-            const PipeI& p = it->second;
-            s.vw += p.vw;
-            s.fw += p.fw;
-            if (p.ptr) s.now.ptr = true;
-            size_t from = s.now.rd.size();
-            addAcc(s, p.rd, s.now.rd);
-            addAcc(s, p.wr, s.now.wr);
-            for (size_t i = from; i < s.now.rd.size(); i++) {
-              uint64_t h = s.now.rd[i].h;
-              if (h == s.cur.depth) { s.readD = true; continue; }
-              for (uint32_t k = 0; k < s.cur.n; k++) if (s.cur.img[k] == h) s.readC = true;
-            }
-          }
-          static void tidy(std::vector<Res>& v) {
-            auto key = [](const Res& r) { return std::make_tuple(r.h, r.lo, r.hi); };
-            std::sort(v.begin(), v.end(), [&](const Res& a, const Res& b) { return key(a) < key(b); });
-            v.erase(std::unique(v.begin(), v.end(),
-                                [&](const Res& a, const Res& b) { return key(a) == key(b); }), v.end());
-          }
-          static uint64_t hits(const std::vector<Res>& w, const std::vector<Res>& o) {
-            for (auto& a : w)
-              for (auto& b : o)
-                if (a.h == b.h && a.lo < b.hi && b.lo < a.hi) return a.hi - a.lo;
-            return 0;
-          }
-          static void endPass(CbS& s) {
-            if (s.inPass && s.had) {
-              tidy(s.now.rd);
-              tidy(s.now.wr);
-              GapS& g = tGap[(s.key << 3) | s.kind];
-              g.n++;
-              g.draws += s.draws;
-              g.load += s.load;
-              g.readC += s.readC;
-              g.readD += s.readD;
-              g.vw += s.vw;
-              g.fw += s.fw;
-              if (s.kind == 3) {
-                uint64_t z;
-                if (s.now.unk || s.prev.unk) g.unk++;
-                else if (s.now.ptr || s.prev.ptr) g.ptr++;
-                else if (s.now.wr.empty() && s.prev.wr.empty()) g.none++;
-                else if ((z = hits(s.prev.wr, s.now.rd)) || (z = hits(s.prev.wr, s.now.wr))) { g.after++; g.size = z; }
-                else if ((z = hits(s.now.wr, s.prev.rd))) { g.war++; g.size = z; }
-                else g.indep++;
-              }
-              tLast = s.cur.hash;
-            }
-            s.prev = std::move(s.now);
-            s.now = Acc{};
-            s.inPass = s.readC = s.readD = false;
-            s.gBar = s.gWork = s.draws = s.vw = s.fw = 0;
-          }
-
-          static void passReport() {
-            uint64_t f = tFrames.exchange(0), pushes = dPush.exchange(0);
-            double d = f ? (double)f : 1.0;
-            const double M = 1048576.0;
-            static const char* const kn[8] = {"first in buffer", "same, other buffer", "same, nothing between",
-              "same, barriers between", "same, work between", "back to earlier", "shares targets", "new targets"};
-            GapS sum[8]{};
-            uint64_t n = 0, load = 0;
-            std::vector<std::pair<uint64_t, GapS>> w(tGap.begin(), tGap.end());
-            for (auto& e : w) {
-              GapS& a = sum[e.first & 7];
-              GapS& b = e.second;
-              n += b.n; load += b.load;
-              a.n += b.n; a.draws += b.draws; a.load += b.load; a.readC += b.readC; a.readD += b.readD;
-              a.vw += b.vw; a.fw += b.fw; a.none += b.none; a.indep += b.indep; a.after += b.after;
-              a.war += b.war; a.ptr += b.ptr; a.unk += b.unk;
-            }
-            LOG("pass: %llu frames; per frame: passes %.1f, load %.0f MiB, descriptor pushes %.0f, pipelines known %u",
-                (unsigned long long)f, n / d, load / d / M, pushes / d, (unsigned)tPipe.size());
-            LOG("pass: barriers per frame: outside %.1f, inside %.1f, fragment-to-geometry %.1f, with images %.1f, relaxed %.1f, compute part kept %.1f",
-                bOut / d, bIn / d, bF2G / d, bImg / d, bRelax / d, bKeep / d);
-            for (int i = 0; i < 8; i++) {
-              GapS& a = sum[i];
-              if (!a.n) continue;
-              LOG("pass: gap [%s]: passes %.1f, draws %.1f, load %.0f MiB, reads own color %.1f, own depth %.1f, draws writing memory: vertex %.1f, fragment %.1f",
-                  kn[i], a.n / d, a.draws / d, a.load / d / M, a.readC / d, a.readD / d, a.vw / d, a.fw / d);
-            }
-            GapS& q = sum[3];
-            LOG("pass: merge total: no writes %.1f, independent %.1f, uses earlier write %.1f, write after read %.1f, pointer %.1f, unknown %.1f",
-                q.none / d, q.indep / d, q.after / d, q.war / d, q.ptr / d, q.unk / d);
-            std::sort(w.begin(), w.end(), [](const std::pair<uint64_t, GapS>& x, const std::pair<uint64_t, GapS>& y) {
-              return x.second.load > y.second.load;
-            });
-            int shown = 0;
-            for (auto& e : w) {
-              if ((e.first & 7) != 3 || shown++ >= 6) continue;
-              uint64_t k = e.first >> 3;
-              GapS& a = e.second;
-              LOG("pass: merge %ux%u fmt %u att %u: passes %.1f, load %.0f MiB, no writes %.1f, independent %.1f, uses earlier write %.1f, write after read %.1f, pointer %.1f, unknown %.1f, reads own %.1f, writing draws: vertex %.1f, fragment %.1f, last clash %llu bytes",
-                  (unsigned)((k >> 40) & 0xffff), (unsigned)((k >> 24) & 0xffff), (unsigned)((k >> 8) & 0xffff),
-                  (unsigned)(k & 0xff), a.n / d, a.load / d / M, a.none / d, a.indep / d, a.after / d, a.war / d,
-                  a.ptr / d, a.unk / d, (a.readC + a.readD) / d, a.vw / d, a.fw / d, (unsigned long long)a.size);
-            }
-            tGap.clear();
-            bOut = bIn = bF2G = bImg = bRelax = bKeep = 0;
-          }
-
           static const uint64_t S_ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
           static const uint64_t S_GFX = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
           static const uint64_t S_CT = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -302,34 +208,43 @@ jobs:
             return (ss & S_ALL) && (ds & S_ALL) && ((sa & VK_ACCESS_MEMORY_WRITE_BIT) || (sa & w) == w) &&
                    (da & VK_ACCESS_MEMORY_READ_BIT);
           }
+          // Remembers which earlier work a later draw can already rely on.
+          static void settle(CbS& s, uint64_t ss, uint64_t sa, uint64_t ds, uint64_t da) {
+            if (!(ds & (S_ALL | S_GFX)) || !(da & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT))) return;
+            const uint64_t mw = VK_ACCESS_MEMORY_WRITE_BIT;
+            if ((ss & (S_ALL | S_GFX)) && (sa & (mw | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT))) s.openG = false;
+            if ((ss & (S_ALL | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)) &&
+                (sa & (mw | VK_ACCESS_SHADER_WRITE_BIT))) s.openC = false;
+            if ((ss & (S_ALL | VK_PIPELINE_STAGE_TRANSFER_BIT)) &&
+                (sa & (mw | VK_ACCESS_TRANSFER_WRITE_BIT))) s.openT = false;
+          }
           // 0: unchanged, 1: relaxed, 2: relaxed and the compute/transfer part kept
-          static int noteBarrier(VkCommandBuffer cb, uint64_t src, uint64_t dst, bool cover,
+          static int noteBarrier(CbS& s, uint64_t src, uint64_t dst, bool cover,
                                  uint32_t mem, uint32_t buf, uint32_t img) {
-            bool on = overlapOn();
-            std::lock_guard<std::mutex> g(tLock);
-            CbS& s = tCb[cb];
-            if (s.inPass) { bIn++; return 0; }
-            bOut++;
-            s.gBar++;
-            static uint64_t total;
-            if (++total % 40000 == 0) passReport();
+            if (s.logical) return 0;
+            C[cOut]++;
             bool f2g = (src & (S_ALL | S_GFX | S_FRAG)) && (dst & (S_ALL | S_GFX | S_GEOM));
-            bF2G += f2g;
-            bImg += img > 0;
             bool first = !s.seen, work = s.work;
             s.seen = true;
             if (cover) s.work = false;
-            if (!on || !f2g || first || !mem || buf || img) return 0;
+            if ((buf || img) && s.lastSig) s.why = cImage;
+            if (!overlapOn() || !f2g || first || !mem || buf || img) return 0;
             if (!(src & (S_ALL | S_GFX)) || !(dst & (S_ALL | S_GFX))) return 0;
-            bRelax++;
-            if (work && (src & (S_ALL | S_CT))) { bKeep++; return 2; }
+            C[cRelax]++;
+            if (work && (src & (S_ALL | S_CT))) { C[cKeep]++; return 2; }
             return 1;
           }
 
           static PFN_vkCmdPipelineBarrier nBar1;
           static PFN_vkCmdPipelineBarrier2 nBar2;
           static PFN_vkBeginCommandBuffer nBeginCb;
+          static PFN_vkEndCommandBuffer nEndCb;
           static PFN_vkCmdBeginRendering nBeginDyn;
+          static PFN_vkCmdEndRendering nEndDyn;
+          static PFN_vkCmdBeginQuery nBeginQ;
+          static PFN_vkCmdEndQuery nEndQ;
+          static PFN_vkBindImageMemory nBindI;
+          static PFN_vkBindImageMemory2 nBindI2;
           static PFN_vkCreateImageView nView;
           static PFN_vkCreateShaderModule nMod;
           static PFN_vkCreateGraphicsPipelines nPipe;
@@ -339,12 +254,15 @@ jobs:
           static PFN_vkCmdPushDescriptorSetWithTemplateKHR nPushT;
           static PFN_mbSignal nSig;
 
-          static VKAPI_ATTR void VKAPI_CALL tBar1(VkCommandBuffer cb, VkPipelineStageFlags src,
-              VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t mn, const VkMemoryBarrier* m,
-              uint32_t bn, const VkBufferMemoryBarrier* b, uint32_t in, const VkImageMemoryBarrier* im) {
+          static void bar1(VkCommandBuffer cb, CbS& s, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+              VkDependencyFlags dep, uint32_t mn, const VkMemoryBarrier* m, uint32_t bn,
+              const VkBufferMemoryBarrier* b, uint32_t in, const VkImageMemoryBarrier* im) {
             bool cover = false;
-            for (uint32_t i = 0; i < mn; i++) cover |= covers(src, m[i].srcAccessMask, dst, m[i].dstAccessMask);
-            int act = noteBarrier(cb, src, dst, cover, mn, bn, in);
+            for (uint32_t i = 0; i < mn; i++) {
+              cover |= covers(src, m[i].srcAccessMask, dst, m[i].dstAccessMask);
+              settle(s, src, m[i].srcAccessMask, dst, m[i].dstAccessMask);
+            }
+            int act = noteBarrier(s, src, dst, cover, mn, bn, in);
             if (!act) { nBar1(cb, src, dst, dep, mn, m, bn, b, in, im); return; }
             VkMemoryBarrier x{};
             x.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -355,13 +273,14 @@ jobs:
             nBar1(cb, (VkPipelineStageFlags)S_GFX, (VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,
                   0, nullptr, 0, nullptr);
           }
-          static VKAPI_ATTR void VKAPI_CALL tBar2(VkCommandBuffer cb, const VkDependencyInfo* di) {
+          static void bar2(VkCommandBuffer cb, CbS& s, const VkDependencyInfo* di) {
             uint64_t src = 0, dst = 0;
             bool cover = false;
             for (uint32_t i = 0; i < di->memoryBarrierCount; i++) {
               auto& m = di->pMemoryBarriers[i];
               src |= m.srcStageMask; dst |= m.dstStageMask;
               cover |= covers(m.srcStageMask, m.srcAccessMask, m.dstStageMask, m.dstAccessMask);
+              settle(s, m.srcStageMask, m.srcAccessMask, m.dstStageMask, m.dstAccessMask);
             }
             for (uint32_t i = 0; i < di->bufferMemoryBarrierCount; i++) {
               src |= di->pBufferMemoryBarriers[i].srcStageMask; dst |= di->pBufferMemoryBarriers[i].dstStageMask;
@@ -369,7 +288,7 @@ jobs:
             for (uint32_t i = 0; i < di->imageMemoryBarrierCount; i++) {
               src |= di->pImageMemoryBarriers[i].srcStageMask; dst |= di->pImageMemoryBarriers[i].dstStageMask;
             }
-            int act = noteBarrier(cb, src, dst, cover, di->memoryBarrierCount,
+            int act = noteBarrier(s, src, dst, cover, di->memoryBarrierCount,
                                   di->bufferMemoryBarrierCount, di->imageMemoryBarrierCount);
             if (!act) { nBar2(cb, di); return; }
             VkMemoryBarrier2 x[2]{};
@@ -388,29 +307,275 @@ jobs:
             c.pMemoryBarriers = x;
             nBar2(cb, &c);
           }
+          static void play(VkCommandBuffer cb, CbS& s, const HB& h) {
+            if (!h.v2) {
+              bar1(cb, s, h.src, h.dst, h.dep, (uint32_t)h.a.size(), h.a.data(), 0, nullptr, 0, nullptr);
+              return;
+            }
+            VkDependencyInfo c{};
+            c.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            c.dependencyFlags = h.dep;
+            c.memoryBarrierCount = (uint32_t)h.b.size();
+            c.pMemoryBarriers = h.b.data();
+            bar2(cb, s, &c);
+          }
+          static bool sameBar(const HB& x, const HB& y) {
+            if (x.v2 != y.v2 || x.src != y.src || x.dst != y.dst || x.dep != y.dep ||
+                x.a.size() != y.a.size() || x.b.size() != y.b.size()) return false;
+            for (size_t i = 0; i < x.a.size(); i++)
+              if (x.a[i].srcAccessMask != y.a[i].srcAccessMask || x.a[i].dstAccessMask != y.a[i].dstAccessMask)
+                return false;
+            for (size_t i = 0; i < x.b.size(); i++)
+              if (x.b[i].srcAccessMask != y.b[i].srcAccessMask || x.b[i].dstAccessMask != y.b[i].dstAccessMask ||
+                  x.b[i].srcStageMask != y.b[i].srcStageMask || x.b[i].dstStageMask != y.b[i].dstStageMask)
+                return false;
+            return true;
+          }
+
+          // Ends the pass in the driver and gives back every barrier that was held for it.
+          static void realEnd(VkCommandBuffer cb, CbS& s) {
+            bool in = s.logical;
+            s.logical = s.phys = s.held = s.soft = false;
+            nEndDyn(cb);
+            s.openG = true;
+            std::vector<HB> a, b;
+            a.swap(s.owed);
+            b.swap(s.pend);
+            for (auto& h : a) play(cb, s, h);
+            for (auto& h : b) play(cb, s, h);
+            s.logical = in;
+          }
+          static void flushHeld(VkCommandBuffer cb, CbS& s) {
+            if (s.held) realEnd(cb, s);
+          }
+          static void fixRend(Rend& r) {
+            r.ri.pColorAttachments = r.col;
+            r.ri.pDepthAttachment = r.hasD ? &r.dep : nullptr;
+            r.ri.pStencilAttachment = r.hasS ? &r.st : nullptr;
+          }
+          static void copyRend(const VkRenderingInfo* ri, Rend& r) {
+            r = Rend{};
+            r.ri = *ri;
+            r.sig = 1469598103934665603ull;
+            r.ok = !ri->pNext && !ri->flags && ri->colorAttachmentCount <= 8;
+            r.allLoad = true;
+            auto mix = [&](uint64_t x) { r.sig = (r.sig ^ x) * 1099511628211ull; };
+            auto add = [&](const VkRenderingAttachmentInfo& t) {
+              mix((uint64_t)t.imageView);
+              if (!t.imageView) return;
+              mix(t.imageLayout);
+              mix(t.storeOp);
+              if (t.pNext || t.resolveMode != VK_RESOLVE_MODE_NONE || t.storeOp != VK_ATTACHMENT_STORE_OP_STORE)
+                r.ok = false;
+              if (t.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) r.allLoad = false;
+            };
+            mix((uint64_t)(uint32_t)ri->renderArea.offset.x << 32 | (uint32_t)ri->renderArea.offset.y);
+            mix((uint64_t)ri->renderArea.extent.width << 32 | ri->renderArea.extent.height);
+            mix((uint64_t)ri->layerCount << 32 | ri->viewMask);
+            mix(ri->colorAttachmentCount);
+            for (uint32_t i = 0; i < ri->colorAttachmentCount && i < 8; i++) {
+              r.col[i] = ri->pColorAttachments[i];
+              add(r.col[i]);
+            }
+            if (ri->pDepthAttachment) { r.hasD = true; r.dep = *ri->pDepthAttachment; add(r.dep); }
+            mix(7);
+            if (ri->pStencilAttachment) { r.hasS = true; r.st = *ri->pStencilAttachment; add(r.st); }
+          }
+          static void openPass(VkCommandBuffer cb, CbS& s, const VkRenderingInfo* ri) {
+            s.logical = s.phys = true;
+            s.held = s.soft = s.wrote = false;
+            s.settled = !(s.openG || s.openC || s.openT);
+            s.lastSig = 0;
+            nBeginDyn(cb, ri);
+          }
+
+          static VKAPI_ATTR void VKAPI_CALL tBeginDyn(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+            CbS& s = cs(cb);
+            C[cPass]++;
+            if (!mergeOn()) {
+              s.logical = true;
+              nBeginDyn(cb, ri);
+              return;
+            }
+            Rend t;
+            copyRend(ri, t);
+            s.draws = 0;
+            if (s.held && t.ok && t.allLoad && t.sig == s.r.sig) {
+              s.r = t;
+              s.held = false;
+              s.logical = s.soft = true;
+              s.nt = 0;
+              uint64_t bytes = 0;
+              {
+                std::lock_guard<std::mutex> g(tLock);
+                auto add = [&](const VkRenderingAttachmentInfo& x, bool count) {
+                  if (!x.imageView) return;
+                  auto it = tView.find(x.imageView);
+                  ViewI v = it != tView.end() ? it->second : ViewI{(uint64_t)x.imageView, 0};
+                  if (s.nt < 10) s.tid[s.nt++] = v.id;
+                  if (count) bytes += fmtBytes(v.fmt);
+                };
+                for (uint32_t i = 0; i < t.ri.colorAttachmentCount; i++) add(t.col[i], true);
+                if (t.hasD) add(t.dep, true);
+                if (t.hasS) add(t.st, false);
+              }
+              C[cMerged]++;
+              C[cDropped] += s.pend.size();
+              C[cKiB] += bytes * t.ri.renderArea.extent.width * t.ri.renderArea.extent.height / 1024;
+              return;
+            }
+            flushHeld(cb, s);
+            if (s.lastSig == t.sig && s.why) C[s.why]++;
+            s.r = t;
+            openPass(cb, s, ri);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tEndDyn(VkCommandBuffer cb) {
+            CbS& s = cs(cb);
+            s.logical = false;
+            if (!s.phys) {
+              s.openG = true;
+              nEndDyn(cb);
+              return;
+            }
+            uint32_t why = !s.r.ok ? cOptions : !s.settled ? cUnsettled : s.wrote ? cWrote : s.nq ? cQuery : 0;
+            if (!why) {
+              if (s.soft)
+                for (auto& h : s.pend) {
+                  bool dup = false;
+                  for (auto& o : s.owed) dup |= sameBar(o, h);
+                  if (!dup) s.owed.push_back(h);
+                }
+              s.pend.clear();
+              s.soft = false;
+              s.held = true;
+              return;
+            }
+            realEnd(cb, s);
+            s.lastSig = s.r.sig;
+            s.why = why;
+          }
+
+          static bool readsOwn(CbS& s) {
+            std::lock_guard<std::mutex> g(tLock);
+            for (uint32_t k : s.pipe->rd)
+              for (auto it = s.bound.lower_bound((uint64_t)k << 24);
+                   it != s.bound.end() && (it->first >> 24) == k; ++it) {
+                auto v = tView.find(it->second);
+                if (v == tView.end()) continue;
+                for (uint32_t i = 0; i < s.nt; i++) if (s.tid[i] == v->second.id) return true;
+              }
+            return false;
+          }
+          static void onDraw(VkCommandBuffer cb, CbS& s) {
+            if (!s.phys) return;
+            bool writes = !s.pipe || !s.pipe->known || s.pipe->writes;
+            if (s.soft) {
+              bool own = s.pipe && readsOwn(s);
+              if (writes || own) {
+                if (!s.nq) {
+                  realEnd(cb, s);
+                  fixRend(s.r);
+                  openPass(cb, s, &s.r.ri);
+                  C[cSplit]++;
+                } else {
+                  C[own ? cLateR : cLateW]++;
+                }
+              }
+            }
+            if (writes) s.wrote = true;
+            s.draws++;
+            for (auto& q : s.later) { nBeginQ(cb, q.pool, q.q, q.f); s.nq++; }
+            s.later.clear();
+          }
+          static VKAPI_ATTR void VKAPI_CALL tBeginQ(VkCommandBuffer cb, VkQueryPool p, uint32_t q,
+              VkQueryControlFlags f) {
+            CbS& s = cs(cb);
+            flushHeld(cb, s);
+            if (s.soft && !s.draws) { s.later.push_back(Qry{p, q, f}); return; }
+            s.nq++;
+            nBeginQ(cb, p, q, f);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tEndQ(VkCommandBuffer cb, VkQueryPool p, uint32_t q) {
+            CbS& s = cs(cb);
+            flushHeld(cb, s);
+            for (size_t i = 0; i < s.later.size(); i++) {
+              if (s.later[i].pool != p || s.later[i].q != q) continue;
+              nBeginQ(cb, p, q, s.later[i].f);
+              s.later.erase(s.later.begin() + i);
+              nEndQ(cb, p, q);
+              return;
+            }
+            if (s.nq) s.nq--;
+            nEndQ(cb, p, q);
+          }
+
+          static VKAPI_ATTR void VKAPI_CALL tBar1(VkCommandBuffer cb, VkPipelineStageFlags src,
+              VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t mn, const VkMemoryBarrier* m,
+              uint32_t bn, const VkBufferMemoryBarrier* b, uint32_t in, const VkImageMemoryBarrier* im) {
+            CbS& s = cs(cb);
+            if (s.held && !bn && !in) {
+              HB h{};
+              h.src = src; h.dst = dst; h.dep = dep;
+              h.a.assign(m, m + mn);
+              s.pend.push_back(std::move(h));
+              return;
+            }
+            flushHeld(cb, s);
+            bar1(cb, s, src, dst, dep, mn, m, bn, b, in, im);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tBar2(VkCommandBuffer cb, const VkDependencyInfo* di) {
+            CbS& s = cs(cb);
+            if (s.held && !di->pNext && !di->bufferMemoryBarrierCount && !di->imageMemoryBarrierCount) {
+              HB h{};
+              h.v2 = true;
+              h.dep = di->dependencyFlags;
+              h.b.assign(di->pMemoryBarriers, di->pMemoryBarriers + di->memoryBarrierCount);
+              s.pend.push_back(std::move(h));
+              return;
+            }
+            flushHeld(cb, s);
+            bar2(cb, s, di);
+          }
 
           static VKAPI_ATTR VkResult VKAPI_CALL tBeginCb(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
-            {
-              std::lock_guard<std::mutex> g(tLock);
-              CbS s{};
-              s.inPass = bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-              tCb[cb] = s;
-            }
+            CbS& s = cs(cb);
+            s = CbS{};
+            s.logical = (bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0;
+            s.openG = s.openC = s.openT = true;
             return nBeginCb(cb, bi);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tEndCb(VkCommandBuffer cb) {
+            flushHeld(cb, cs(cb));
+            return nEndCb(cb);
+          }
+
+          // Two images at the same place in memory count as one.
+          static void noteBind(VkImage i, VkDeviceMemory m, VkDeviceSize o) {
+            std::lock_guard<std::mutex> g(tLock);
+            tMem[i] = m ? (uint64_t)m ^ ((uint64_t)o * 1099511628211ull) : (uint64_t)i;
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tBindI(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o) {
+            noteBind(i, m, o);
+            return nBindI(d, i, m, o);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tBindI2(VkDevice d, uint32_t n, const VkBindImageMemoryInfo* b) {
+            for (uint32_t i = 0; i < n; i++) noteBind(b[i].image, b[i].memory, b[i].memoryOffset);
+            return nBindI2(d, n, b);
           }
           static VKAPI_ATTR VkResult VKAPI_CALL tMkView(VkDevice d, const VkImageViewCreateInfo* ci,
               const VkAllocationCallbacks* a, VkImageView* out) {
             VkResult r = nView(d, ci, a, out);
             if (r == VK_SUCCESS) {
               std::lock_guard<std::mutex> g(tLock);
-              tView[*out] = ViewI{(uint64_t)ci->image, (uint32_t)ci->format};
+              auto it = tMem.find(ci->image);
+              tView[*out] = ViewI{it != tMem.end() ? it->second : (uint64_t)ci->image, (uint32_t)ci->format};
             }
             return r;
           }
           static VKAPI_ATTR VkResult VKAPI_CALL tMkMod(VkDevice d, const VkShaderModuleCreateInfo* ci,
               const VkAllocationCallbacks* a, VkShaderModule* out) {
             VkResult r = nMod(d, ci, a, out);
-            if (r == VK_SUCCESS) {
+            if (r == VK_SUCCESS && mergeOn()) {
               ModI m = parseSpv(ci->pCode, ci->codeSize);
               std::lock_guard<std::mutex> g(tLock);
               tMod[*out] = std::move(m);
@@ -423,7 +588,7 @@ jobs:
           static VKAPI_ATTR VkResult VKAPI_CALL tMkPipe(VkDevice d, VkPipelineCache pc, uint32_t n,
               const VkGraphicsPipelineCreateInfo* ci, const VkAllocationCallbacks* a, VkPipeline* out) {
             VkResult r = nPipe(d, pc, n, ci, a, out);
-            if (r < 0) return r;
+            if (r < 0 || !mergeOn()) return r;
             for (uint32_t i = 0; i < n; i++) {
               if (!out[i]) continue;
               PipeI p{};
@@ -446,10 +611,7 @@ jobs:
                 }
                 if (!found) { p.known = false; continue; }
                 join(p.rd, m.rd);
-                join(p.wr, m.wr);
-                p.ptr |= m.ptr;
-                bool wr = m.ptr || !m.wr.empty();
-                if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) p.fw |= wr; else p.vw |= wr;
+                p.writes |= m.ptr || !m.wr.empty();
               }
               for (auto* x = (const VkBaseInStructure*)ci[i].pNext; x; x = x->pNext) {
                 if (x->sType != VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) continue;
@@ -458,10 +620,9 @@ jobs:
                 for (uint32_t j = 0; j < li->libraryCount; j++) {
                   auto it = tPipe.find(li->pLibraries[j]);
                   if (it == tPipe.end()) { p.known = false; continue; }
-                  const PipeI& q = it->second;
-                  join(p.rd, q.rd);
-                  join(p.wr, q.wr);
-                  p.vw |= q.vw; p.fw |= q.fw; p.ptr |= q.ptr; p.known &= q.known;
+                  join(p.rd, it->second.rd);
+                  p.writes |= it->second.writes;
+                  p.known &= it->second.known;
                 }
               }
               std::lock_guard<std::mutex> g(tLock);
@@ -470,99 +631,43 @@ jobs:
             return r;
           }
           static VKAPI_ATTR void VKAPI_CALL tBindP(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
-            if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && mergeOn()) {
+              CbS& s = cs(cb);
               std::lock_guard<std::mutex> g(tLock);
-              tCb[cb].pipe = p;
+              auto it = tPipe.find(p);
+              s.pipe = it != tPipe.end() ? &it->second : nullptr;
             }
             nBindP(cb, bp, p);
           }
-          static VKAPI_ATTR void VKAPI_CALL tBeginDyn(VkCommandBuffer cb, const VkRenderingInfo* ri) {
-            {
-              std::lock_guard<std::mutex> g(tLock);
-              Tgt t{};
-              t.hash = 1469598103934665603ull;
-              uint32_t f0 = 0, bytes = 0;
-              auto add = [&](const VkRenderingAttachmentInfo* x, bool depth) {
-                uint64_t h = x ? (uint64_t)x->imageView : 0;
-                t.hash = (t.hash ^ h) * 1099511628211ull;
-                if (!h) return;
-                ViewI vi{};
-                auto it = tView.find(x->imageView);
-                if (it != tView.end()) vi = it->second;
-                if (!t.n) f0 = vi.fmt;
-                if (x->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) bytes += fmtBytes(vi.fmt);
-                if (t.n < 10) t.img[t.n++] = vi.img;
-                if (depth) t.depth = vi.img;
-              };
-              for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) add(&ri->pColorAttachments[i], false);
-              add(ri->pDepthAttachment, true);
-              CbS& s = tCb[cb];
-              VkExtent2D e = ri->renderArea.extent;
-              s.key = ((uint64_t)(e.width & 0xffff) << 40) | ((uint64_t)(e.height & 0xffff) << 24) |
-                      ((uint64_t)(f0 & 0xffff) << 8) | t.n;
-              s.load = (uint64_t)e.width * e.height * bytes;
-              s.kind = passKind(s, t);
-              if (s.kind < 2 || s.kind > 4) s.past.push_back(t.hash);
-              s.cur = t;
-              s.had = s.inPass = true;
-            }
-            nBeginDyn(cb, ri);
-          }
-          static VKAPI_ATTR VkResult VKAPI_CALL tSig(VkQueue q, uint32_t n, const VkSemaphore* s, VkImage i, int* fd) {
-            tFrames++;
-            return nSig(q, n, s, i, fd);
-          }
 
           static void noteDesc(CbS& s, uint32_t set, uint32_t bind, uint32_t elem, VkDescriptorType t,
-                               const VkDescriptorImageInfo* i, const VkDescriptorBufferInfo* b) {
-            Res r{};
-            switch (t) {
-              case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-              case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-              case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-              case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-                if (!i || !i->imageView) break;
-                auto it = tView.find(i->imageView);
-                if (it != tView.end()) r = Res{it->second.img, 0, ~0ull};
-                break;
-              }
-              case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-              case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-              case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-              case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-                if (b && b->buffer)
-                  r = Res{(uint64_t)b->buffer, b->offset,
-                          b->range == VK_WHOLE_SIZE ? ~0ull : b->offset + b->range};
-                break;
-              default: break;
-            }
+                               const VkDescriptorImageInfo* i) {
+            if (t != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && t != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                t != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && t != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) return;
             uint64_t k = ((uint64_t)((set << 16) | (bind & 0xffff)) << 24) | (elem & 0xffffff);
-            s.bound[k] = r;
+            s.bound[k] = i ? i->imageView : VK_NULL_HANDLE;
           }
           static void noteWrites(VkCommandBuffer cb, uint32_t set, uint32_t n, const VkWriteDescriptorSet* w) {
-            std::lock_guard<std::mutex> g(tLock);
-            CbS& s = tCb[cb];
+            if (!mergeOn()) return;
+            CbS& s = cs(cb);
             for (uint32_t i = 0; i < n; i++)
               for (uint32_t j = 0; j < w[i].descriptorCount; j++)
                 noteDesc(s, set, w[i].dstBinding, w[i].dstArrayElement + j, w[i].descriptorType,
-                         w[i].pImageInfo ? &w[i].pImageInfo[j] : nullptr,
-                         w[i].pBufferInfo ? &w[i].pBufferInfo[j] : nullptr);
+                         w[i].pImageInfo ? &w[i].pImageInfo[j] : nullptr);
           }
           static void noteTmpl(VkCommandBuffer cb, uint32_t set, VkDescriptorUpdateTemplate t, const void* data) {
+            if (!mergeOn()) return;
+            CbS& s = cs(cb);
             std::lock_guard<std::mutex> g(tLock);
             auto it = tTmpl.find(t);
             if (it == tTmpl.end() || !it->second.gfx) return;
-            CbS& s = tCb[cb];
             for (auto& e : it->second.e)
-              for (uint32_t j = 0; j < e.descriptorCount; j++) {
-                const char* p = (const char*)data + e.offset + j * e.stride;
+              for (uint32_t j = 0; j < e.descriptorCount; j++)
                 noteDesc(s, set, e.dstBinding, e.dstArrayElement + j, e.descriptorType,
-                         (const VkDescriptorImageInfo*)p, (const VkDescriptorBufferInfo*)p);
-              }
+                         (const VkDescriptorImageInfo*)((const char*)data + e.offset + j * e.stride));
           }
           static VKAPI_ATTR void VKAPI_CALL tPush(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l,
               uint32_t set, uint32_t n, const VkWriteDescriptorSet* w) {
-            dPush++;
             if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) noteWrites(cb, set, n, w);
             nPush(cb, bp, l, set, n, w);
           }
@@ -580,7 +685,6 @@ jobs:
           }
           static VKAPI_ATTR void VKAPI_CALL tPushT(VkCommandBuffer cb, VkDescriptorUpdateTemplate t,
               VkPipelineLayout l, uint32_t set, const void* data) {
-            dPush++;
             noteTmpl(cb, set, t, data);
             nPushT(cb, t, l, set, data);
           }
@@ -588,31 +692,52 @@ jobs:
           static PFN_vkCmdPushDescriptorSet2KHR nPush2;
           static PFN_vkCmdPushDescriptorSetWithTemplate2KHR nPushT2;
           static VKAPI_ATTR void VKAPI_CALL tPush2(VkCommandBuffer cb, const VkPushDescriptorSetInfoKHR* i) {
-            dPush++;
             if (i->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
               noteWrites(cb, i->set, i->descriptorWriteCount, i->pDescriptorWrites);
             nPush2(cb, i);
           }
           static VKAPI_ATTR void VKAPI_CALL tPushT2(VkCommandBuffer cb,
               const VkPushDescriptorSetWithTemplateInfoKHR* i) {
-            dPush++;
             noteTmpl(cb, i->set, i->descriptorUpdateTemplate, i->pData);
             nPushT2(cb, i);
           }
           #endif
 
-          // Kind 0: compute or transfer work, 1: end of a pass, 2: draw, 3: begin of an old style pass
+          static void passReport() {
+            double v[cCount];
+            uint64_t f = C[cFrames].exchange(0);
+            for (int i = 0; i < cCount; i++) v[i] = i == cFrames ? (double)f : (double)C[i].exchange(0) / (f ? f : 1);
+            double mib = v[cKiB] / 1024.0;
+            LOG("pass: %.0f frames; per frame: app passes %.1f, merged %.1f, split again %.1f, round trips saved %.0f MiB each way, barriers dropped %.1f",
+                v[cFrames], v[cPass], v[cMerged], v[cSplit], mib, v[cDropped]);
+            LOG("pass: same targets but not merged: options %.1f, not settled %.1f, wrote memory %.1f, query %.1f, work between %.1f, image barrier %.1f; late writes %.2f, late own reads %.2f",
+                v[cOptions], v[cUnsettled], v[cWrote], v[cQuery], v[cWork], v[cImage], v[cLateW], v[cLateR]);
+            LOG("pass: barriers per frame %.1f, relaxed %.1f, compute part kept %.1f", v[cOut], v[cRelax], v[cKeep]);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tSig(VkQueue q, uint32_t n, const VkSemaphore* s, VkImage i, int* fd) {
+            if (++C[cFrames] == 200) passReport();
+            return nSig(q, n, s, i, fd);
+          }
+
+          // Kind 0: compute, 1: transfer, 2: draw, 3: begin of an old style pass, 4: end of one,
+          // 5: only has to be outside a pass, 6: secondary command buffers
           template <int Kind, int Id, class F> struct Tap;
           template <int Kind, int Id, class... A> struct Tap<Kind, Id, void (VKAPI_PTR*)(VkCommandBuffer, A...)> {
             static inline void (VKAPI_PTR* next)(VkCommandBuffer, A...) = nullptr;
             static VKAPI_ATTR void VKAPI_CALL call(VkCommandBuffer cb, A... a) {
-              {
-                std::lock_guard<std::mutex> g(tLock);
-                CbS& s = tCb[cb];
-                if (Kind == 0) { s.work = true; s.gWork++; }
-                if (Kind == 1) endPass(s);
-                if (Kind == 2) noteDraw(s);
-                if (Kind == 3) { s.inPass = true; s.had = false; }
+              CbS& s = cs(cb);
+              if (Kind == 2) {
+                onDraw(cb, s);
+              } else {
+                bool was = s.held;
+                flushHeld(cb, s);
+                if (was) s.lastSig = s.r.sig;
+                if (Kind == 0 || Kind == 1 || Kind == 6) { s.work = true; s.why = cWork; }
+                if (Kind == 0 || Kind == 6) s.openC = true;
+                if (Kind == 1 || Kind == 6) s.openT = true;
+                if (Kind == 3) s.logical = true;
+                if (Kind == 4) s.logical = false;
+                if (Kind == 4 || Kind == 6) s.openG = true;
               }
               next(cb, a...);
             }
@@ -627,12 +752,20 @@ jobs:
             HK("vkCmdPipelineBarrier2", nBar2, tBar2)
             HK("vkCmdPipelineBarrier2KHR", nBar2, tBar2)
             HK("vkBeginCommandBuffer", nBeginCb, tBeginCb)
+            HK("vkEndCommandBuffer", nEndCb, tEndCb)
+            HK("vkCmdBeginRendering", nBeginDyn, tBeginDyn)
+            HK("vkCmdBeginRenderingKHR", nBeginDyn, tBeginDyn)
+            HK("vkCmdEndRendering", nEndDyn, tEndDyn)
+            HK("vkCmdEndRenderingKHR", nEndDyn, tEndDyn)
+            HK("vkCmdBeginQuery", nBeginQ, tBeginQ)
+            HK("vkCmdEndQuery", nEndQ, tEndQ)
+            HK("vkBindImageMemory", nBindI, tBindI)
+            HK("vkBindImageMemory2", nBindI2, tBindI2)
+            HK("vkBindImageMemory2KHR", nBindI2, tBindI2)
             HK("vkCreateImageView", nView, tMkView)
             HK("vkCreateShaderModule", nMod, tMkMod)
             HK("vkCreateGraphicsPipelines", nPipe, tMkPipe)
             HK("vkCmdBindPipeline", nBindP, tBindP)
-            HK("vkCmdBeginRendering", nBeginDyn, tBeginDyn)
-            HK("vkCmdBeginRenderingKHR", nBeginDyn, tBeginDyn)
             HK("vkCmdPushDescriptorSet", nPush, tPush)
             HK("vkCmdPushDescriptorSetKHR", nPush, tPush)
             HK("vkCreateDescriptorUpdateTemplate", nMkTmpl, tMkTmpl)
@@ -648,36 +781,44 @@ jobs:
             HK("vkQueueSignalReleaseImageANDROID", nSig, tSig)
             TAP(3, vkCmdBeginRenderPass)
             TAP(3, vkCmdBeginRenderPass2)
-            TAP(1, vkCmdEndRenderPass)
-            TAP(1, vkCmdEndRenderPass2)
-            TAP(1, vkCmdEndRendering)
+            TAP(4, vkCmdEndRenderPass)
+            TAP(4, vkCmdEndRenderPass2)
             TAP(2, vkCmdDraw)
             TAP(2, vkCmdDrawIndexed)
             TAP(2, vkCmdDrawIndirect)
             TAP(2, vkCmdDrawIndexedIndirect)
             TAP(2, vkCmdDrawIndirectCount)
             TAP(2, vkCmdDrawIndexedIndirectCount)
+            TAP(2, vkCmdDrawMultiEXT)
+            TAP(2, vkCmdDrawMultiIndexedEXT)
             TAP(0, vkCmdDispatch)
             TAP(0, vkCmdDispatchIndirect)
             TAP(0, vkCmdDispatchBase)
-            TAP(0, vkCmdCopyBuffer)
-            TAP(0, vkCmdCopyBuffer2)
-            TAP(0, vkCmdCopyImage)
-            TAP(0, vkCmdCopyImage2)
-            TAP(0, vkCmdCopyBufferToImage)
-            TAP(0, vkCmdCopyBufferToImage2)
-            TAP(0, vkCmdCopyImageToBuffer)
-            TAP(0, vkCmdCopyImageToBuffer2)
-            TAP(0, vkCmdBlitImage)
-            TAP(0, vkCmdBlitImage2)
-            TAP(0, vkCmdResolveImage)
-            TAP(0, vkCmdResolveImage2)
-            TAP(0, vkCmdFillBuffer)
-            TAP(0, vkCmdUpdateBuffer)
-            TAP(0, vkCmdClearColorImage)
-            TAP(0, vkCmdClearDepthStencilImage)
-            TAP(0, vkCmdCopyQueryPoolResults)
-            TAP(0, vkCmdExecuteCommands)
+            TAP(1, vkCmdCopyBuffer)
+            TAP(1, vkCmdCopyBuffer2)
+            TAP(1, vkCmdCopyImage)
+            TAP(1, vkCmdCopyImage2)
+            TAP(1, vkCmdCopyBufferToImage)
+            TAP(1, vkCmdCopyBufferToImage2)
+            TAP(1, vkCmdCopyImageToBuffer)
+            TAP(1, vkCmdCopyImageToBuffer2)
+            TAP(1, vkCmdBlitImage)
+            TAP(1, vkCmdBlitImage2)
+            TAP(1, vkCmdResolveImage)
+            TAP(1, vkCmdResolveImage2)
+            TAP(1, vkCmdFillBuffer)
+            TAP(1, vkCmdUpdateBuffer)
+            TAP(1, vkCmdClearColorImage)
+            TAP(1, vkCmdClearDepthStencilImage)
+            TAP(1, vkCmdCopyQueryPoolResults)
+            TAP(5, vkCmdResetQueryPool)
+            TAP(5, vkCmdSetEvent)
+            TAP(5, vkCmdSetEvent2)
+            TAP(5, vkCmdResetEvent)
+            TAP(5, vkCmdResetEvent2)
+            TAP(5, vkCmdWaitEvents)
+            TAP(5, vkCmdWaitEvents2)
+            TAP(6, vkCmdExecuteCommands)
           #undef HK
           #undef TAP
             return nullptr;
@@ -689,7 +830,7 @@ jobs:
           s = s.replace(a, code + a + "\n  if (PFN_vkVoidFunction h = passHook(n, p)) return h;")
           open("placed.h", "w").write(s)
           EOF
-          python3 overlap.py
+          python3 merge.py
 
       - name: Add switches
         run: |
@@ -744,7 +885,8 @@ jobs:
               out/meta.json > exp/meta.json
             (cd exp && zip -9 "../LAB-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
           }
-          variant why "MBSHIM_OVERLAP=1"
+          variant overlap "MBSHIM_OVERLAP=1"
+          variant merge "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1"
 
       - name: Publish
         run: |
