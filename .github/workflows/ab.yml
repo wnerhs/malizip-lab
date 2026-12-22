@@ -44,7 +44,7 @@ jobs:
           bash -e l2.sh
           bash -e l3.sh
 
-      - name: Add wait comparison
+      - name: Add cost comparison
         run: |
           cat > ab.py <<'EOF'
           s = open("placed.h").read()
@@ -52,68 +52,108 @@ jobs:
               global s
               assert s.count(a) == 1, "not found exactly once: " + a
               s = s.replace(a, b)
-          rep('static bool overlapOn() { static bool v = envOn("MBSHIM_OVERLAP", "overlap"); return v; }',
-              '// 0 off, 1 overlap, 2 tight, 3 limit\n'
-              'static std::atomic<int> abMode{1};\n'
-              'static bool overlapOn() { return abMode.load() != 0; }')
-          rep("if (work && (src & (S_ALL | S_CT))) { C[cKeep]++; return 2; }",
-              "if (work && (src & (S_ALL | S_CT))) {\n"
-              "    int m = abMode.load();\n"
-              "    if (m >= 2 && (dst & S_ALL)) s.work = false;\n"
-              "    if (m == 3) return 3;\n"
-              "    C[cKeep]++;\n"
-              "    return 2;\n"
-              "  }")
-          rep("nBar1(cb, (VkPipelineStageFlags)S_GFX, (VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,",
-              "nBar1(cb, (VkPipelineStageFlags)(act == 3 ? (S_GFX | S_CT) : S_GFX), "
-              "(VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,")
-          rep("x[0].srcStageMask = S_GFX;", "x[0].srcStageMask = act == 3 ? (S_GFX | S_CT) : S_GFX;")
+          rep("const PipeI* pipe;", "const PipeI* pipe;\n  int cls, mode;")
+          a = "static uint32_t fmtBytes(uint32_t f) {"
+          rep(a, r'''
+          // 0 normal, 1 no depth-only passes, 2 no object passes, 3 no light passes, 4 no other passes, 5 no pixels
+          static std::atomic<int> abMode{0};
+          static std::atomic<uint64_t> abDraws{0}, abSkips{0}, abCuts{0};
+          static int passClass(const VkRenderingInfo* ri) {
+            uint32_t n = 0;
+            VkImageView first = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+              VkImageView v = ri->pColorAttachments[i].imageView;
+              if (!v) continue;
+              if (!n) first = v;
+              n++;
+            }
+            if (!n) return 1;
+            if (n >= 5) return 2;
+            std::lock_guard<std::mutex> g(tLock);
+            auto it = tView.find(first);
+            return it != tView.end() && it->second.fmt == 122 ? 3 : 4;
+          }
+          static bool dropDraw(CbS& s) {
+            abDraws++;
+            if (s.mode < 1 || s.mode > 4 || s.cls != s.mode) return false;
+            abSkips++;
+            return true;
+          }
+          static PFN_vkCmdSetScissor nSci;
+          static PFN_vkCmdSetScissorWithCount nSciN;
+          static std::vector<VkRect2D> cutRects(uint32_t n, const VkRect2D* r) {
+            std::vector<VkRect2D> v(r, r + n);
+            for (auto& x : v) {
+              x.extent.width = std::min(x.extent.width, 1u);
+              x.extent.height = std::min(x.extent.height, 1u);
+            }
+            abCuts++;
+            return v;
+          }
+          static VKAPI_ATTR void VKAPI_CALL tSci(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r) {
+            if (cs(cb).mode != 5) { nSci(cb, first, n, r); return; }
+            std::vector<VkRect2D> v = cutRects(n, r);
+            nSci(cb, first, n, v.data());
+          }
+          static VKAPI_ATTR void VKAPI_CALL tSciN(VkCommandBuffer cb, uint32_t n, const VkRect2D* r) {
+            if (cs(cb).mode != 5) { nSciN(cb, n, r); return; }
+            std::vector<VkRect2D> v = cutRects(n, r);
+            nSciN(cb, n, v.data());
+          }
+          ''' + a)
+          rep("C[cPass]++;", "C[cPass]++;\n  s.cls = passClass(ri);")
+          rep("s = CbS{};", "s = CbS{};\n  s.mode = abMode.load();")
+          rep("onDraw(cb, s);", "if (dropDraw(s)) return;\n        onDraw(cb, s);")
+          a = 'HK("vkQueueSignalReleaseImageANDROID", nSig, tSig)'
+          rep(a, 'HK("vkCmdSetScissor", nSci, tSci)\n'
+                 '  HK("vkCmdSetScissorWithCount", nSciN, tSciN)\n'
+                 '  HK("vkCmdSetScissorWithCountEXT", nSciN, tSciN)\n  ' + a)
           rep("if (++C[cFrames] == 200) passReport();", "abTick();")
           a = "static VKAPI_ATTR VkResult VKAPI_CALL tSig("
           rep(a, r'''
           #include <time.h>
-          // Changes the mode every 8 seconds of play and compares the time between frames.
+          // Changes the mode every 6 seconds of play and compares the time between frames.
           static void abTick() {
-            static const int order[8] = {0, 1, 2, 3, 3, 2, 1, 0};
-            static const char* const name[4] = {"off", "overlap", "tight", "limit"};
-            static std::vector<double> t[4];
-            static double kept[4], relaxed[4];
+            static const int order[12] = {0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0};
+            static const char* const name[6] = {"normal", "no shadow", "no objects", "no light", "no other", "no pixels"};
+            static std::vector<double> t[6];
+            static double draws[6], skips[6], cuts[6];
             static double last, start;
-            static uint64_t passes, keeps, relaxes;
-            static int slot, round;
+            static uint64_t passes, d0, s0, c0;
+            static int slot, round, low;
             timespec ts{};
             clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
             double ms = now - last;
             last = now;
-            uint64_t p = C[cPass].load(), k = C[cKeep].load(), r = C[cRelax].load();
-            uint64_t dp = p - passes, dk = k - keeps, dr = r - relaxes;
-            passes = p;
-            keeps = k;
-            relaxes = r;
-            if (dp < 60 || ms > 1000.0) { start = now; return; }
+            uint64_t p = C[cPass].load(), d = abDraws.load(), k = abSkips.load(), c = abCuts.load();
+            uint64_t dp = p - passes, dd = d - d0, dk = k - s0, dc = c - c0;
+            passes = p; d0 = d; s0 = k; c0 = c;
+            low = dp < 60 ? low + 1 : 0;
+            if (low >= 5 || ms > 1000.0) { start = now; return; }
             int m = order[slot];
             if (now - start > 1500.0) {
               t[m].push_back(ms);
-              kept[m] += (double)dk;
-              relaxed[m] += (double)dr;
+              draws[m] += (double)dd;
+              skips[m] += (double)dk;
+              cuts[m] += (double)dc;
             }
-            if (now - start < 8000.0) return;
+            if (now - start < 6000.0) return;
             start = now;
-            if (++slot == 8) {
+            if (++slot == 12) {
               slot = 0;
               round++;
-              for (int i = 0; i < 4; i++) {
+              for (int i = 0; i < 6; i++) {
                 std::vector<double>& v = t[i];
                 if (v.empty()) continue;
                 std::sort(v.begin(), v.end());
                 double sum = 0;
                 for (double x : v) sum += x;
                 size_t n = v.size();
-                LOG("pass: ab round %d [%s]: frames %u, average %.2f ms, median %.2f ms, p90 %.2f ms, relaxed %.1f, compute waits kept %.1f",
-                    round, name[i], (unsigned)n, sum / n, v[n / 2], v[n * 9 / 10], relaxed[i] / n, kept[i] / n);
+                LOG("pass: ab round %d [%s]: frames %u, average %.2f ms, median %.2f ms, p90 %.2f ms, draws %.0f, left out %.0f, scissors cut %.0f",
+                    round, name[i], (unsigned)n, sum / n, v[n / 2], v[n * 9 / 10], draws[i] / n, skips[i] / n, cuts[i] / n);
                 v.clear();
-                kept[i] = relaxed[i] = 0;
+                draws[i] = skips[i] = cuts[i] = 0;
               }
             }
             abMode = order[slot];
@@ -129,11 +169,11 @@ jobs:
       - name: Build comparison
         run: |
           sed -i '/^variant [a-z]/d' l5.sh
-          echo 'variant waits "MBSHIM_AB=1"' >> l5.sh
+          echo 'variant cost "MBSHIM_OVERLAP=1"' >> l5.sh
           bash -e l5.sh
 
       - name: Publish
         run: |
           gh release create "ab-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
-            --repo "$GITHUB_REPOSITORY" --title "AB build $GITHUB_RUN_NUMBER waits" \
-            --notes "Experimental, may crash. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
+            --repo "$GITHUB_REPOSITORY" --title "AB build $GITHUB_RUN_NUMBER cost" \
+            --notes "Measurement only, the picture breaks on purpose. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
