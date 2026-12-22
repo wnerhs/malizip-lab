@@ -38,137 +38,324 @@ jobs:
           bash -e s3.sh
           bash -e s4.sh
 
-      - name: Add image audit
+      - name: Add pass log and overlap
         run: |
-          cat > audit.py <<'EOF'
-          def patch(path, pairs, optional=()):
-              s = open(path).read()
-              for a, b in pairs:
-                  assert s.count(a) == 1, path + ": not found exactly once: " + a
-                  s = s.replace(a, b)
-              for a, b in optional:
-                  if s.count(a) == 1:
-                      s = s.replace(a, b)
-              open(path, "w").write(s)
-
-          patch("shim.cpp",
-              [("ExtList ext(pd, &c);",
-                "ExtList ext(pd, &c);\n"
-                "  VkPhysicalDeviceImageCompressionControlFeaturesEXT icc{};\n"
-                "  icc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;\n"
-                "  compressionOn = auditCompression(pd, &c, &icc);")],
-              optional=[(
-                '#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__)',
-                '#define LOG(...) (__android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__), '
-                'fprintf(stderr, "MBShim " __VA_ARGS__), fprintf(stderr, "\\n"))')])
+          cat > overlap.py <<'EOF'
+          s = open("shim.cpp").read()
+          a = '#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__)'
+          if s.count(a) == 1:
+              s = s.replace(a,
+                  '#define LOG(...) (__android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__), '
+                  'fprintf(stderr, "MBShim " __VA_ARGS__), fprintf(stderr, "\\n"))')
+          open("shim.cpp", "w").write(s)
 
           code = r'''
-          static bool compressionOn;
-          static std::mutex auditLock;
-          static PFN_vkCreateImage nextCreateImage;
-          struct Audit { uint64_t n, bytes; };
-          static Audit aDef, aOff, aUnk;
-          static uint32_t aMutNoList, aStorage, aLinear, aRT, aBig;
+          #include <algorithm>
+          #include <atomic>
+          #include <utility>
 
-          static bool auditCompression(VkPhysicalDevice pd, VkDeviceCreateInfo* c,
-                                       VkPhysicalDeviceImageCompressionControlFeaturesEXT* icc) {
-            bool ext = false;
-            for (uint32_t i = 0; i < c->enabledExtensionCount; i++)
-              ext |= eq(c->ppEnabledExtensionNames[i], "VK_EXT_image_compression_control");
-            if (!ext) { LOG("img: driver has no VK_EXT_image_compression_control"); return false; }
-            for (auto* h = (const VkBaseInStructure*)c->pNext; h; h = h->pNext)
-              if (h->sType == icc->sType)
-                return ((const VkPhysicalDeviceImageCompressionControlFeaturesEXT*)h)->imageCompressionControl;
-            auto f2 = (PFN_vkGetPhysicalDeviceFeatures2)
-                real->GetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2");
-            VkPhysicalDeviceImageCompressionControlFeaturesEXT q{};
-            q.sType = icc->sType;
-            VkPhysicalDeviceFeatures2 f{};
-            f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-            f.pNext = &q;
-            if (f2) f2(pd, &f);
-            if (!q.imageCompressionControl) { LOG("img: imageCompressionControl feature missing"); return false; }
-            icc->imageCompressionControl = VK_TRUE;
-            icc->pNext = (void*)c->pNext;
-            c->pNext = icc;
-            LOG("img: compression reporting on");
-            return true;
+          typedef VkResult (VKAPI_PTR *PFN_mbSignal)(VkQueue, uint32_t, const VkSemaphore*, VkImage, int*);
+          struct CbS { bool inPass, seen, work; VkFramebuffer fb; };
+          struct RpI { uint32_t n, loadB, storeB, f0; };
+          struct PassS { uint64_t n, resumed, load, store, again; };
+          static std::mutex tLock;
+          static std::unordered_map<VkCommandBuffer, CbS> tCb;
+          static std::unordered_map<VkRenderPass, RpI> tRp;
+          static std::unordered_map<uint64_t, PassS> tPass;
+          static uint64_t bOut, bIn, bF2G, bImg, bRelax, bKeep;
+          static std::atomic<uint64_t> tFrames{0};
+
+          static bool overlapOn() {
+            static bool on = []() {
+              bool v = getenv("MBSHIM_OVERLAP") != nullptr;
+              LOG("pass: overlap %s", v ? "on" : "off");
+              return v;
+            }();
+            return on;
+          }
+          static uint32_t fmtBytes(VkFormat f) {
+            switch ((int)f) {
+              case 9: case 13: case 127: return 1;
+              case 16: case 70: case 76: case 124: return 2;
+              case 97: case 95: case 91: case 103: case 130: return 8;
+              case 109: case 107: return 16;
+              default: return 4;
+            }
+          }
+          template <class CI> static void noteRp(VkRenderPass rp, const CI* ci) {
+            RpI r{};
+            r.n = ci->attachmentCount;
+            for (uint32_t i = 0; i < ci->attachmentCount; i++) {
+              auto& t = ci->pAttachments[i];
+              if (!i) r.f0 = (uint32_t)t.format;
+              if (t.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) r.loadB += fmtBytes(t.format);
+              if (t.storeOp == VK_ATTACHMENT_STORE_OP_STORE) r.storeB += fmtBytes(t.format);
+            }
+            std::lock_guard<std::mutex> g(tLock);
+            tRp[rp] = r;
+          }
+          static void addPass(CbS& s, VkFramebuffer fb, VkExtent2D e, const RpI& r) {
+            uint64_t px = (uint64_t)e.width * e.height;
+            uint64_t key = ((uint64_t)(e.width & 0xffff) << 40) | ((uint64_t)(e.height & 0xffff) << 24) |
+                           ((uint64_t)(r.f0 & 0xffff) << 8) | (r.n & 0xff);
+            PassS& p = tPass[key];
+            p.n++;
+            p.load += px * r.loadB;
+            p.store += px * r.storeB;
+            if (fb && fb == s.fb && r.loadB) { p.resumed++; p.again += px * r.loadB; }
+            s.fb = fb;
+            s.inPass = true;
+          }
+          static void passReport() {
+            uint64_t f = tFrames.exchange(0);
+            double d = f ? (double)f : 1.0;
+            PassS t{};
+            std::vector<std::pair<uint64_t, PassS>> v(tPass.begin(), tPass.end());
+            for (auto& e : v) {
+              t.n += e.second.n; t.resumed += e.second.resumed;
+              t.load += e.second.load; t.store += e.second.store; t.again += e.second.again;
+            }
+            const double M = 1048576.0;
+            LOG("pass: %llu frames; per frame: passes %.1f, resumed %.1f, load %.0f MiB, store %.0f MiB, reloaded by resumes %.0f MiB",
+                (unsigned long long)f, t.n / d, t.resumed / d, t.load / d / M, t.store / d / M, t.again / d / M);
+            LOG("pass: barriers per frame: outside %.1f, inside %.1f, fragment-to-geometry %.1f, with images %.1f, relaxed %.1f, compute part kept %.1f",
+                bOut / d, bIn / d, bF2G / d, bImg / d, bRelax / d, bKeep / d);
+            std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, PassS>& x, const std::pair<uint64_t, PassS>& y) {
+              return x.second.load + x.second.store > y.second.load + y.second.store;
+            });
+            for (size_t i = 0; i < v.size() && i < 10; i++) {
+              uint64_t k = v[i].first;
+              PassS& p = v[i].second;
+              LOG("pass: top %ux%u fmt %u att %u: passes %.1f, resumed %.1f, load %.0f MiB, store %.0f MiB",
+                  (unsigned)((k >> 40) & 0xffff), (unsigned)((k >> 24) & 0xffff), (unsigned)((k >> 8) & 0xffff),
+                  (unsigned)(k & 0xff), p.n / d, p.resumed / d, p.load / d / M, p.store / d / M);
+            }
+            tPass.clear();
+            bOut = bIn = bF2G = bImg = bRelax = bKeep = 0;
           }
 
-          static VKAPI_ATTR VkResult VKAPI_CALL lowCreateImage(VkDevice d,
-              const VkImageCreateInfo* ci, const VkAllocationCallbacks* a, VkImage* out) {
-            VkResult r = nextCreateImage(d, ci, a, out);
-            if (r != VK_SUCCESS) return r;
-            uint32_t list = 0;
-            for (auto* h = (const VkBaseInStructure*)ci->pNext; h; h = h->pNext)
-              if (h->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
-                list = ((const VkImageFormatListCreateInfo*)h)->viewFormatCount;
-            static auto reqs = (PFN_vkGetImageMemoryRequirements)realDev(d, "vkGetImageMemoryRequirements");
-            static auto lay2 = compressionOn
-                ? (PFN_vkGetImageSubresourceLayout2EXT)realDev(d, "vkGetImageSubresourceLayout2EXT") : nullptr;
-            VkMemoryRequirements mr{};
-            if (reqs) reqs(d, *out, &mr);
-            int comp = -1;
-            uint32_t cf = 0, rate = 0;
-            if (lay2) {
-              VkImageCompressionPropertiesEXT cp{};
-              cp.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
-              VkSubresourceLayout2EXT sl{};
-              sl.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
-              sl.pNext = &cp;
-              VkImageSubresource2EXT sr{};
-              sr.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
-              VkFormat f = ci->format;
-              sr.imageSubresource.aspectMask = f == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT
-                  : (f >= VK_FORMAT_D16_UNORM && f <= VK_FORMAT_D32_SFLOAT_S8_UINT) ? VK_IMAGE_ASPECT_DEPTH_BIT
-                  : VK_IMAGE_ASPECT_COLOR_BIT;
-              lay2(d, *out, &sr, &sl);
-              cf = cp.imageCompressionFlags;
-              rate = cp.imageCompressionFixedRateFlags;
-              comp = (cf & VK_IMAGE_COMPRESSION_DISABLED_EXT) ? 0 : 1;
+          static const uint64_t S_ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+          static const uint64_t S_GFX = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+          static const uint64_t S_CT = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+          static const uint64_t S_FRAG = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+          static const uint64_t S_GEOM = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+              VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+
+          static bool covers(uint64_t ss, uint64_t sa, uint64_t ds, uint64_t da) {
+            const uint64_t w = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            return (ss & S_ALL) && (ds & S_ALL) && ((sa & VK_ACCESS_MEMORY_WRITE_BIT) || (sa & w) == w) &&
+                   (da & VK_ACCESS_MEMORY_READ_BIT);
+          }
+          // 0: unchanged, 1: relaxed, 2: relaxed and the compute/transfer part kept
+          static int noteBarrier(VkCommandBuffer cb, uint64_t src, uint64_t dst, bool cover,
+                                 uint32_t mem, uint32_t buf, uint32_t img) {
+            bool on = overlapOn();
+            std::lock_guard<std::mutex> g(tLock);
+            CbS& s = tCb[cb];
+            if (s.inPass) { bIn++; return 0; }
+            bOut++;
+            static uint64_t total;
+            if (++total % 40000 == 0) passReport();
+            bool f2g = (src & (S_ALL | S_GFX | S_FRAG)) && (dst & (S_ALL | S_GFX | S_GEOM));
+            bF2G += f2g;
+            bImg += img > 0;
+            bool first = !s.seen, work = s.work;
+            s.seen = true;
+            if (cover) s.work = false;
+            if (!on || !f2g || first || !mem || buf || img) return 0;
+            if (!(src & (S_ALL | S_GFX)) || !(dst & (S_ALL | S_GFX))) return 0;
+            bRelax++;
+            if (work && (src & (S_ALL | S_CT))) { bKeep++; return 2; }
+            return 1;
+          }
+
+          static PFN_vkCmdPipelineBarrier nBar1;
+          static PFN_vkCmdPipelineBarrier2 nBar2;
+          static PFN_vkBeginCommandBuffer nBeginCb;
+          static PFN_vkCreateRenderPass nRp1;
+          static PFN_vkCreateRenderPass2 nRp2;
+          static PFN_vkCmdBeginRenderPass nBegin1;
+          static PFN_vkCmdBeginRenderPass2 nBegin2;
+          static PFN_vkCmdBeginRendering nBeginDyn;
+          static PFN_mbSignal nSig;
+
+          static VKAPI_ATTR void VKAPI_CALL tBar1(VkCommandBuffer cb, VkPipelineStageFlags src,
+              VkPipelineStageFlags dst, VkDependencyFlags dep, uint32_t mn, const VkMemoryBarrier* m,
+              uint32_t bn, const VkBufferMemoryBarrier* b, uint32_t in, const VkImageMemoryBarrier* im) {
+            bool cover = false;
+            for (uint32_t i = 0; i < mn; i++) cover |= covers(src, m[i].srcAccessMask, dst, m[i].dstAccessMask);
+            int act = noteBarrier(cb, src, dst, cover, mn, bn, in);
+            if (!act) { nBar1(cb, src, dst, dep, mn, m, bn, b, in, im); return; }
+            VkMemoryBarrier x{};
+            x.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            x.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            x.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            if (act == 2)
+              nBar1(cb, (VkPipelineStageFlags)S_CT, dst, 0, 1, &x, 0, nullptr, 0, nullptr);
+            nBar1(cb, (VkPipelineStageFlags)S_GFX, (VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,
+                  0, nullptr, 0, nullptr);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tBar2(VkCommandBuffer cb, const VkDependencyInfo* di) {
+            uint64_t src = 0, dst = 0;
+            bool cover = false;
+            for (uint32_t i = 0; i < di->memoryBarrierCount; i++) {
+              auto& m = di->pMemoryBarriers[i];
+              src |= m.srcStageMask; dst |= m.dstStageMask;
+              cover |= covers(m.srcStageMask, m.srcAccessMask, m.dstStageMask, m.dstAccessMask);
             }
-            bool rt = ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-            bool mut = (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !list;
-            bool st = ci->usage & VK_IMAGE_USAGE_STORAGE_BIT;
-            std::lock_guard<std::mutex> g(auditLock);
-            Audit& A = comp < 0 ? aUnk : comp ? aDef : aOff;
-            A.n++;
-            A.bytes += mr.size;
-            aMutNoList += mut;
-            aStorage += st;
-            aLinear += ci->tiling == VK_IMAGE_TILING_LINEAR;
-            bool show = false;
-            if (rt && aRT < 300) { aRT++; show = true; }
-            else if (comp == 0 && mr.size >= (1u << 20) && aBig < 300) { aBig++; show = true; }
-            if (show)
-              LOG("img %s fmt %d %ux%ux%u mips %u layers %u x%d usage 0x%x flags 0x%x tiling %d list %u comp 0x%x/0x%x %llu KiB",
-                  rt ? "RT" : "tex", (int)ci->format, ci->extent.width, ci->extent.height, ci->extent.depth,
-                  ci->mipLevels, ci->arrayLayers, (int)ci->samples, ci->usage, ci->flags, (int)ci->tiling,
-                  list, cf, rate, (unsigned long long)(mr.size >> 10));
-            uint64_t total = aDef.n + aOff.n + aUnk.n;
-            if (total % 500 == 0)
-              LOG("img summary %llu: default %llu (%llu MiB), disabled %llu (%llu MiB), unknown %llu (%llu MiB); "
-                  "mutable-no-list %u, storage %u, linear %u",
-                  (unsigned long long)total,
-                  (unsigned long long)aDef.n, (unsigned long long)(aDef.bytes >> 20),
-                  (unsigned long long)aOff.n, (unsigned long long)(aOff.bytes >> 20),
-                  (unsigned long long)aUnk.n, (unsigned long long)(aUnk.bytes >> 20),
-                  aMutNoList, aStorage, aLinear);
+            for (uint32_t i = 0; i < di->bufferMemoryBarrierCount; i++) {
+              src |= di->pBufferMemoryBarriers[i].srcStageMask; dst |= di->pBufferMemoryBarriers[i].dstStageMask;
+            }
+            for (uint32_t i = 0; i < di->imageMemoryBarrierCount; i++) {
+              src |= di->pImageMemoryBarriers[i].srcStageMask; dst |= di->pImageMemoryBarriers[i].dstStageMask;
+            }
+            int act = noteBarrier(cb, src, dst, cover, di->memoryBarrierCount,
+                                  di->bufferMemoryBarrierCount, di->imageMemoryBarrierCount);
+            if (!act) { nBar2(cb, di); return; }
+            VkMemoryBarrier2 x[2]{};
+            for (auto& e : x) {
+              e.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+              e.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+              e.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            }
+            x[0].srcStageMask = S_GFX;
+            x[0].dstStageMask = S_FRAG | S_CT;
+            x[1].srcStageMask = S_CT;
+            x[1].dstStageMask = dst;
+            VkDependencyInfo c{};
+            c.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            c.memoryBarrierCount = act == 2 ? 2 : 1;
+            c.pMemoryBarriers = x;
+            nBar2(cb, &c);
+          }
+
+          static VKAPI_ATTR VkResult VKAPI_CALL tBeginCb(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
+            {
+              std::lock_guard<std::mutex> g(tLock);
+              CbS s{};
+              s.inPass = bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+              tCb[cb] = s;
+            }
+            return nBeginCb(cb, bi);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tRp1(VkDevice d, const VkRenderPassCreateInfo* ci,
+              const VkAllocationCallbacks* a, VkRenderPass* out) {
+            VkResult r = nRp1(d, ci, a, out);
+            if (r == VK_SUCCESS) noteRp(*out, ci);
             return r;
           }
+          static VKAPI_ATTR VkResult VKAPI_CALL tRp2(VkDevice d, const VkRenderPassCreateInfo2* ci,
+              const VkAllocationCallbacks* a, VkRenderPass* out) {
+            VkResult r = nRp2(d, ci, a, out);
+            if (r == VK_SUCCESS) noteRp(*out, ci);
+            return r;
+          }
+          static void noteBegin(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi) {
+            std::lock_guard<std::mutex> g(tLock);
+            addPass(tCb[cb], bi->framebuffer, bi->renderArea.extent, tRp[bi->renderPass]);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tBegin1(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi,
+              VkSubpassContents c) {
+            noteBegin(cb, bi);
+            nBegin1(cb, bi, c);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tBegin2(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi,
+              const VkSubpassBeginInfo* si) {
+            noteBegin(cb, bi);
+            nBegin2(cb, bi, si);
+          }
+          static VKAPI_ATTR void VKAPI_CALL tBeginDyn(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+            RpI r{};
+            auto add = [&](const VkRenderingAttachmentInfo* t) {
+              if (!t || !t->imageView) return;
+              r.n++;
+              if (t->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) r.loadB += 4;
+              if (t->storeOp == VK_ATTACHMENT_STORE_OP_STORE) r.storeB += 4;
+            };
+            for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) add(&ri->pColorAttachments[i]);
+            add(ri->pDepthAttachment);
+            {
+              std::lock_guard<std::mutex> g(tLock);
+              addPass(tCb[cb], VK_NULL_HANDLE, ri->renderArea.extent, r);
+            }
+            nBeginDyn(cb, ri);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tSig(VkQueue q, uint32_t n, const VkSemaphore* s, VkImage i, int* fd) {
+            tFrames++;
+            return nSig(q, n, s, i, fd);
+          }
+
+          // Kind 0 marks compute or transfer work, kind 1 ends a render pass.
+          template <int Kind, int Id, class F> struct Tap;
+          template <int Kind, int Id, class... A> struct Tap<Kind, Id, void (VKAPI_PTR*)(VkCommandBuffer, A...)> {
+            static inline void (VKAPI_PTR* next)(VkCommandBuffer, A...) = nullptr;
+            static VKAPI_ATTR void VKAPI_CALL call(VkCommandBuffer cb, A... a) {
+              {
+                std::lock_guard<std::mutex> g(tLock);
+                CbS& s = tCb[cb];
+                if (Kind) s.inPass = false; else s.work = true;
+              }
+              next(cb, a...);
+            }
+          };
+
+          static PFN_vkVoidFunction passHook(const char* n, PFN_vkVoidFunction p) {
+            if (!p) return nullptr;
+          #define HK(name, var, fn) if (eq(n, name)) { var = (decltype(var))p; return (PFN_vkVoidFunction)fn; }
+          #define TAP(kind, name) if (eq(n, #name) || eq(n, #name "KHR")) { \
+              using H = Tap<kind, __LINE__, PFN_##name>; H::next = (PFN_##name)p; return (PFN_vkVoidFunction)H::call; }
+            HK("vkCmdPipelineBarrier", nBar1, tBar1)
+            HK("vkCmdPipelineBarrier2", nBar2, tBar2)
+            HK("vkCmdPipelineBarrier2KHR", nBar2, tBar2)
+            HK("vkBeginCommandBuffer", nBeginCb, tBeginCb)
+            HK("vkCreateRenderPass", nRp1, tRp1)
+            HK("vkCreateRenderPass2", nRp2, tRp2)
+            HK("vkCreateRenderPass2KHR", nRp2, tRp2)
+            HK("vkCmdBeginRenderPass", nBegin1, tBegin1)
+            HK("vkCmdBeginRenderPass2", nBegin2, tBegin2)
+            HK("vkCmdBeginRenderPass2KHR", nBegin2, tBegin2)
+            HK("vkCmdBeginRendering", nBeginDyn, tBeginDyn)
+            HK("vkCmdBeginRenderingKHR", nBeginDyn, tBeginDyn)
+            HK("vkQueueSignalReleaseImageANDROID", nSig, tSig)
+            TAP(1, vkCmdEndRenderPass)
+            TAP(1, vkCmdEndRenderPass2)
+            TAP(1, vkCmdEndRendering)
+            TAP(0, vkCmdDispatch)
+            TAP(0, vkCmdDispatchIndirect)
+            TAP(0, vkCmdDispatchBase)
+            TAP(0, vkCmdCopyBuffer)
+            TAP(0, vkCmdCopyBuffer2)
+            TAP(0, vkCmdCopyImage)
+            TAP(0, vkCmdCopyImage2)
+            TAP(0, vkCmdCopyBufferToImage)
+            TAP(0, vkCmdCopyBufferToImage2)
+            TAP(0, vkCmdCopyImageToBuffer)
+            TAP(0, vkCmdCopyImageToBuffer2)
+            TAP(0, vkCmdBlitImage)
+            TAP(0, vkCmdBlitImage2)
+            TAP(0, vkCmdResolveImage)
+            TAP(0, vkCmdResolveImage2)
+            TAP(0, vkCmdFillBuffer)
+            TAP(0, vkCmdUpdateBuffer)
+            TAP(0, vkCmdClearColorImage)
+            TAP(0, vkCmdClearDepthStencilImage)
+            TAP(0, vkCmdCopyQueryPoolResults)
+            TAP(0, vkCmdExecuteCommands)
+          #undef HK
+          #undef TAP
+            return nullptr;
+          }
           '''
+          s = open("placed.h").read()
           a = "static PFN_vkVoidFunction lowHook(const char* n, PFN_vkVoidFunction p) {"
-          b = 'return p && eq(n, "vkAllocateMemory") ? (PFN_vkVoidFunction)lowAllocate : p;'
-          patch("placed.h", [
-              ('for (const char* w : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"}) {',
-               'for (const char* w : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", '
-               '"VK_EXT_image_compression_control"}) {'),
-              (a, code + a),
-              (b, 'if (p && eq(n, "vkCreateImage")) { nextCreateImage = (PFN_vkCreateImage)p; '
-                  'return (PFN_vkVoidFunction)lowCreateImage; }\n  ' + b),
-          ])
+          assert s.count(a) == 1, "lowHook not found"
+          s = s.replace(a, code + a + "\n  if (PFN_vkVoidFunction h = passHook(n, p)) return h;")
+          open("placed.h", "w").write(s)
           EOF
-          python3 audit.py
+          python3 overlap.py
 
       - name: Add switches
         run: |
@@ -197,9 +384,6 @@ jobs:
           ''' + a)
           a = 'if (!id || !eq(id, "vk0")) return -ENOENT;'
           rep(a, a + "\n  applyEnv();")
-          a = 'const char* name = "libVkLayer_malibridge_compat.so";'
-          rep(a, 'if (getenv("MBSHIM_DIRECT")) { layerGIPA = nextGIPA; layerGDPA = nextGDPA; '
-                 'LOG("direct mode"); return true; }\n  ' + a)
           s = "#include <stdlib.h>\n" + s
           open("shim.cpp", "w").write(s)
           EOF
@@ -226,7 +410,8 @@ jobs:
               out/meta.json > exp/meta.json
             (cd exp && zip -9 "../LAB-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
           }
-          variant audit ""
+          variant passlog ""
+          variant overlap "MBSHIM_OVERLAP=1"
 
       - name: Publish
         run: |
