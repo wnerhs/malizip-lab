@@ -38,6 +38,138 @@ jobs:
           bash -e s3.sh
           bash -e s4.sh
 
+      - name: Add image audit
+        run: |
+          cat > audit.py <<'EOF'
+          def patch(path, pairs, optional=()):
+              s = open(path).read()
+              for a, b in pairs:
+                  assert s.count(a) == 1, path + ": not found exactly once: " + a
+                  s = s.replace(a, b)
+              for a, b in optional:
+                  if s.count(a) == 1:
+                      s = s.replace(a, b)
+              open(path, "w").write(s)
+
+          patch("shim.cpp",
+              [("ExtList ext(pd, &c);",
+                "ExtList ext(pd, &c);\n"
+                "  VkPhysicalDeviceImageCompressionControlFeaturesEXT icc{};\n"
+                "  icc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;\n"
+                "  compressionOn = auditCompression(pd, &c, &icc);")],
+              optional=[(
+                '#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__)',
+                '#define LOG(...) (__android_log_print(ANDROID_LOG_INFO, "MBShim", __VA_ARGS__), '
+                'fprintf(stderr, "MBShim " __VA_ARGS__), fprintf(stderr, "\\n"))')])
+
+          code = r'''
+          static bool compressionOn;
+          static std::mutex auditLock;
+          static PFN_vkCreateImage nextCreateImage;
+          struct Audit { uint64_t n, bytes; };
+          static Audit aDef, aOff, aUnk;
+          static uint32_t aMutNoList, aStorage, aLinear, aRT, aBig;
+
+          static bool auditCompression(VkPhysicalDevice pd, VkDeviceCreateInfo* c,
+                                       VkPhysicalDeviceImageCompressionControlFeaturesEXT* icc) {
+            bool ext = false;
+            for (uint32_t i = 0; i < c->enabledExtensionCount; i++)
+              ext |= eq(c->ppEnabledExtensionNames[i], "VK_EXT_image_compression_control");
+            if (!ext) { LOG("img: driver has no VK_EXT_image_compression_control"); return false; }
+            for (auto* h = (const VkBaseInStructure*)c->pNext; h; h = h->pNext)
+              if (h->sType == icc->sType)
+                return ((const VkPhysicalDeviceImageCompressionControlFeaturesEXT*)h)->imageCompressionControl;
+            auto f2 = (PFN_vkGetPhysicalDeviceFeatures2)
+                real->GetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2");
+            VkPhysicalDeviceImageCompressionControlFeaturesEXT q{};
+            q.sType = icc->sType;
+            VkPhysicalDeviceFeatures2 f{};
+            f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f.pNext = &q;
+            if (f2) f2(pd, &f);
+            if (!q.imageCompressionControl) { LOG("img: imageCompressionControl feature missing"); return false; }
+            icc->imageCompressionControl = VK_TRUE;
+            icc->pNext = (void*)c->pNext;
+            c->pNext = icc;
+            LOG("img: compression reporting on");
+            return true;
+          }
+
+          static VKAPI_ATTR VkResult VKAPI_CALL lowCreateImage(VkDevice d,
+              const VkImageCreateInfo* ci, const VkAllocationCallbacks* a, VkImage* out) {
+            VkResult r = nextCreateImage(d, ci, a, out);
+            if (r != VK_SUCCESS) return r;
+            uint32_t list = 0;
+            for (auto* h = (const VkBaseInStructure*)ci->pNext; h; h = h->pNext)
+              if (h->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+                list = ((const VkImageFormatListCreateInfo*)h)->viewFormatCount;
+            static auto reqs = (PFN_vkGetImageMemoryRequirements)realDev(d, "vkGetImageMemoryRequirements");
+            static auto lay2 = compressionOn
+                ? (PFN_vkGetImageSubresourceLayout2EXT)realDev(d, "vkGetImageSubresourceLayout2EXT") : nullptr;
+            VkMemoryRequirements mr{};
+            if (reqs) reqs(d, *out, &mr);
+            int comp = -1;
+            uint32_t cf = 0, rate = 0;
+            if (lay2) {
+              VkImageCompressionPropertiesEXT cp{};
+              cp.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+              VkSubresourceLayout2EXT sl{};
+              sl.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
+              sl.pNext = &cp;
+              VkImageSubresource2EXT sr{};
+              sr.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
+              VkFormat f = ci->format;
+              sr.imageSubresource.aspectMask = f == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT
+                  : (f >= VK_FORMAT_D16_UNORM && f <= VK_FORMAT_D32_SFLOAT_S8_UINT) ? VK_IMAGE_ASPECT_DEPTH_BIT
+                  : VK_IMAGE_ASPECT_COLOR_BIT;
+              lay2(d, *out, &sr, &sl);
+              cf = cp.imageCompressionFlags;
+              rate = cp.imageCompressionFixedRateFlags;
+              comp = (cf & VK_IMAGE_COMPRESSION_DISABLED_EXT) ? 0 : 1;
+            }
+            bool rt = ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+            bool mut = (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !list;
+            bool st = ci->usage & VK_IMAGE_USAGE_STORAGE_BIT;
+            std::lock_guard<std::mutex> g(auditLock);
+            Audit& A = comp < 0 ? aUnk : comp ? aDef : aOff;
+            A.n++;
+            A.bytes += mr.size;
+            aMutNoList += mut;
+            aStorage += st;
+            aLinear += ci->tiling == VK_IMAGE_TILING_LINEAR;
+            bool show = false;
+            if (rt && aRT < 300) { aRT++; show = true; }
+            else if (comp == 0 && mr.size >= (1u << 20) && aBig < 300) { aBig++; show = true; }
+            if (show)
+              LOG("img %s fmt %d %ux%ux%u mips %u layers %u x%d usage 0x%x flags 0x%x tiling %d list %u comp 0x%x/0x%x %llu KiB",
+                  rt ? "RT" : "tex", (int)ci->format, ci->extent.width, ci->extent.height, ci->extent.depth,
+                  ci->mipLevels, ci->arrayLayers, (int)ci->samples, ci->usage, ci->flags, (int)ci->tiling,
+                  list, cf, rate, (unsigned long long)(mr.size >> 10));
+            uint64_t total = aDef.n + aOff.n + aUnk.n;
+            if (total % 500 == 0)
+              LOG("img summary %llu: default %llu (%llu MiB), disabled %llu (%llu MiB), unknown %llu (%llu MiB); "
+                  "mutable-no-list %u, storage %u, linear %u",
+                  (unsigned long long)total,
+                  (unsigned long long)aDef.n, (unsigned long long)(aDef.bytes >> 20),
+                  (unsigned long long)aOff.n, (unsigned long long)(aOff.bytes >> 20),
+                  (unsigned long long)aUnk.n, (unsigned long long)(aUnk.bytes >> 20),
+                  aMutNoList, aStorage, aLinear);
+            return r;
+          }
+          '''
+          a = "static PFN_vkVoidFunction lowHook(const char* n, PFN_vkVoidFunction p) {"
+          b = 'return p && eq(n, "vkAllocateMemory") ? (PFN_vkVoidFunction)lowAllocate : p;'
+          patch("placed.h", [
+              ('for (const char* w : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"}) {',
+               'for (const char* w : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", '
+               '"VK_EXT_image_compression_control"}) {'),
+              (a, code + a),
+              (b, 'if (p && eq(n, "vkCreateImage")) { nextCreateImage = (PFN_vkCreateImage)p; '
+                  'return (PFN_vkVoidFunction)lowCreateImage; }\n  ' + b),
+          ])
+          EOF
+          python3 audit.py
+
       - name: Add switches
         run: |
           cat > lab.py <<'EOF'
@@ -94,7 +226,7 @@ jobs:
               out/meta.json > exp/meta.json
             (cd exp && zip -9 "../LAB-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
           }
-                    variant astc "VKBRIDGE_BC_TRANSCODE=1"
+          variant audit ""
 
       - name: Publish
         run: |
