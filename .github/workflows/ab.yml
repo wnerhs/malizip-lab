@@ -1,0 +1,249 @@
+name: AB build
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/ab.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: labrepo
+
+      - name: Load recipes
+        run: |
+          take() {
+            NAME="$1" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              labrepo/.github/workflows/lab.yml > "$2"
+            test -s "$2" || { echo "Step not found in lab.yml: $1"; exit 1; }
+          }
+          take "Load stable recipe" l1.sh
+          take "Add overlap and merge" l2.sh
+          take "Add switches" l3.sh
+          take "Build base" l4.sh
+          take "Build experiments" l5.sh
+          bash -e l1.sh
+
+      - name: Get latest MaliBridge
+        run: bash -e s1.sh
+
+      - name: Build MaliBridge layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+
+      - name: Add core comparison
+        run: |
+          cat > ab.py <<'EOF'
+          s = open("placed.h").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+          rep("if (++C[cFrames] == 200) passReport();", "abTick();")
+          a = "static VKAPI_ATTR VkResult VKAPI_CALL tSig("
+          rep(a, r'''
+          #include <dirent.h>
+          #include <errno.h>
+          #include <sched.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #include <unistd.h>
+          #include <thread>
+          static std::atomic<int> coreMode{0}, mainTid{0};
+
+          static long readNum(const char* path) {
+            FILE* f = fopen(path, "re");
+            if (!f) return 0;
+            long v = 0;
+            if (fscanf(f, "%ld", &v) != 1) v = 0;
+            fclose(f);
+            return v;
+          }
+          static uint32_t getMask(int tid) {
+            cpu_set_t c;
+            CPU_ZERO(&c);
+            if (sched_getaffinity(tid, sizeof c, &c)) return 0;
+            uint32_t m = 0;
+            for (int i = 0; i < 32; i++) if (CPU_ISSET(i, &c)) m |= 1u << i;
+            return m;
+          }
+          static bool setMask(int tid, uint32_t m) {
+            cpu_set_t c;
+            CPU_ZERO(&c);
+            for (int i = 0; i < 32; i++) if (m >> i & 1) CPU_SET(i, &c);
+            return sched_setaffinity(tid, sizeof c, &c) == 0;
+          }
+          static int findThread(const char* prefix) {
+            DIR* d = opendir("/proc/self/task");
+            if (!d) return 0;
+            int found = 0;
+            while (dirent* e = readdir(d)) {
+              int tid = atoi(e->d_name);
+              if (tid <= 0) continue;
+              char path[64], name[32] = {};
+              snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+              FILE* f = fopen(path, "re");
+              if (!f) continue;
+              if (fgets(name, sizeof name, f) && !strncmp(name, prefix, strlen(prefix))) found = tid;
+              fclose(f);
+              if (found) break;
+            }
+            closedir(d);
+            return found;
+          }
+          // Mode 1: the game's main thread on the fastest core, the replay thread on the next ones.
+          static void coreLoop() {
+            long cap[32] = {}, top = 0;
+            for (int i = 0; i < 32; i++) {
+              char path[96];
+              snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+              cap[i] = readNum(path);
+              if (!cap[i]) {
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+                cap[i] = readNum(path);
+              }
+              top = std::max(top, cap[i]);
+            }
+            uint32_t best = 0, mid = 0;
+            for (int i = 0; i < 32; i++) {
+              if (top && cap[i] == top) best |= 1u << i;
+              else if (top && cap[i] * 10 >= top * 7) mid |= 1u << i;
+            }
+            LOG("pass: cores fastest 0x%x, next 0x%x", (unsigned)best, (unsigned)mid);
+            if (!best || !mid) return;
+            int game = 0, replay = 0;
+            while (!game || !replay) {
+              if (!game) game = findThread("0x1001");
+              if (!replay) replay = findThread("vk-replay");
+              if (!game || !replay) usleep(1000000);
+            }
+            uint32_t game0 = getMask(game), replay0 = getMask(replay);
+            LOG("pass: cores before: main thread 0x%x, replay thread 0x%x", (unsigned)game0, (unsigned)replay0);
+            mainTid = game;
+            int shown = 0;
+            bool moved = false;
+            for (;;) {
+              bool on = coreMode.load() == 1;
+              if (on || moved) {
+                uint32_t g = on ? best : game0, r = on ? mid : replay0;
+                bool a = getMask(game) == g || setMask(game, g);
+                int ea = a ? 0 : errno;
+                bool b = getMask(replay) == r || setMask(replay, r);
+                int eb = b ? 0 : errno;
+                if ((!a || !b || on != moved) && shown < 6) {
+                  shown++;
+                  unsigned gm = getMask(game), rm = getMask(replay);
+                  LOG("pass: cores swap %s: main thread 0x%x (error %d), replay thread 0x%x (error %d)",
+                      on ? "on" : "off", gm, ea, rm, eb);
+                }
+                moved = on;
+              }
+              usleep(200000);
+            }
+          }
+          static double mainCpuMs() {
+            int tid = mainTid.load();
+            if (!tid) return 0;
+            char path[64];
+            snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+            FILE* f = fopen(path, "re");
+            if (!f) return 0;
+            unsigned long long ns = 0;
+            if (fscanf(f, "%llu", &ns) != 1) ns = 0;
+            fclose(f);
+            return ns / 1000000.0;
+          }
+          // Changes the mode every 8 seconds of play and compares the time between frames.
+          static void abTick() {
+            static const int order[4] = {0, 1, 1, 0};
+            static const char* const name[2] = {"normal", "swapped"};
+            static std::vector<double> t[2];
+            static double cpu[2], span[2];
+            static double last, start, cpu0, from;
+            static uint64_t passes;
+            static int slot, round;
+            static bool started, counting;
+            if (!started) {
+              started = true;
+              std::thread(coreLoop).detach();
+            }
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            double now = ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+            double ms = now - last;
+            last = now;
+            uint64_t p = C[cPass].load();
+            uint64_t dp = p - passes;
+            passes = p;
+            if (dp < 60 || ms > 1000.0 || !mainTid.load()) {
+              start = now;
+              counting = false;
+              return;
+            }
+            int m = order[slot];
+            if (counting) t[m].push_back(ms);
+            if (!counting && now - start > 1500.0) {
+              counting = true;
+              cpu0 = mainCpuMs();
+              from = now;
+            }
+            if (now - start < 8000.0) return;
+            if (counting) {
+              cpu[m] += mainCpuMs() - cpu0;
+              span[m] += now - from;
+            }
+            start = now;
+            counting = false;
+            if (++slot == 4) {
+              slot = 0;
+              round++;
+              for (int i = 0; i < 2; i++) {
+                std::vector<double>& v = t[i];
+                if (v.empty()) continue;
+                std::sort(v.begin(), v.end());
+                double sum = 0;
+                for (double x : v) sum += x;
+                size_t n = v.size();
+                LOG("pass: ab round %d [%s]: frames %u, average %.2f ms, median %.2f ms, p90 %.2f ms, main thread %.1f ms a frame, busy %.0f %%",
+                    round, name[i], (unsigned)n, sum / n, v[n / 2], v[n * 9 / 10], cpu[i] / n,
+                    span[i] > 0 ? cpu[i] * 100.0 / span[i] : 0.0);
+                v.clear();
+                cpu[i] = span[i] = 0;
+              }
+            }
+            coreMode = order[slot];
+          }
+          ''' + a)
+          open("placed.h", "w").write(s)
+          EOF
+          python3 ab.py
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build comparison
+        run: |
+          sed -i '/^variant [a-z]/d' l5.sh
+          echo 'variant cores "MBSHIM_OVERLAP=1"' >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish
+        run: |
+          gh release create "ab-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "AB build $GITHUB_RUN_NUMBER" \
+            --notes "Experimental, may crash. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
