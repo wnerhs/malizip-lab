@@ -55,7 +55,8 @@ jobs:
           rep("const PipeI* pipe;", "const PipeI* pipe;\n  int cls, mode;")
           a = "static uint32_t fmtBytes(uint32_t f) {"
           rep(a, r'''
-          // 0 normal, 1 no depth-only passes, 2 no object passes, 3 no light passes, 4 no other passes, 5 no pixels
+          // 0 normal, 1 no depth-only passes, 2 no object passes, 3 no light passes, 4 no other passes,
+          // 5 no pixels, 6 no draws at all
           static std::atomic<int> abMode{0};
           static std::atomic<uint64_t> abDraws{0}, abSkips{0}, abCuts{0};
           static int passClass(const VkRenderingInfo* ri) {
@@ -75,7 +76,7 @@ jobs:
           }
           static bool dropDraw(CbS& s) {
             abDraws++;
-            if (s.mode < 1 || s.mode > 4 || s.cls != s.mode) return false;
+            if (s.mode != 6 && (s.mode < 1 || s.mode > 4 || s.cls != s.mode)) return false;
             abSkips++;
             return true;
           }
@@ -112,15 +113,18 @@ jobs:
           a = "static VKAPI_ATTR VkResult VKAPI_CALL tSig("
           rep(a, r'''
           #include <time.h>
-          // Changes the mode every 6 seconds of play and compares the time between frames.
+          // Two minutes after the 3D scene starts, changes the mode every 6 seconds
+          // and compares the time between frames.
           static void abTick() {
-            static const int order[12] = {0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 0};
-            static const char* const name[6] = {"normal", "no shadow", "no objects", "no light", "no other", "no pixels"};
-            static std::vector<double> t[6];
-            static double draws[6], skips[6], cuts[6];
-            static double last, start;
+            static const int order[14] = {0, 1, 2, 3, 4, 5, 6, 6, 5, 4, 3, 2, 1, 0};
+            static const char* const name[7] = {"normal", "no shadow", "no objects", "no light", "no other",
+                                                "no pixels", "no draws"};
+            static std::vector<double> t[7];
+            static double draws[7], skips[7], cuts[7];
+            static double last, start, warm;
             static uint64_t passes, d0, s0, c0;
             static int slot, round, low;
+            static bool running;
             timespec ts{};
             clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
@@ -130,7 +134,27 @@ jobs:
             uint64_t dp = p - passes, dd = d - d0, dk = k - s0, dc = c - c0;
             passes = p; d0 = d; s0 = k; c0 = c;
             low = dp < 60 ? low + 1 : 0;
-            if (low >= 5 || ms > 1000.0) { start = now; return; }
+            if (low >= 30) {
+              if (running) LOG("pass: ab stopped, no 3D scene");
+              running = false;
+              warm = 0;
+              abMode = 0;
+            }
+            if (low >= 5) { start = now; return; }
+            if (!running) {
+              start = now;
+              if (warm == 0) warm = now;
+              if (now - warm < 120000.0) return;
+              running = true;
+              slot = 0;
+              for (int i = 0; i < 7; i++) {
+                t[i].clear();
+                draws[i] = skips[i] = cuts[i] = 0;
+              }
+              LOG("pass: ab started, %.0f draws a frame", (double)dd);
+              return;
+            }
+            if (ms > 1000.0) { start = now; return; }
             int m = order[slot];
             if (now - start > 1500.0) {
               t[m].push_back(ms);
@@ -140,10 +164,10 @@ jobs:
             }
             if (now - start < 6000.0) return;
             start = now;
-            if (++slot == 12) {
+            if (++slot == 14) {
               slot = 0;
               round++;
-              for (int i = 0; i < 6; i++) {
+              for (int i = 0; i < 7; i++) {
                 std::vector<double>& v = t[i];
                 if (v.empty()) continue;
                 std::sort(v.begin(), v.end());
