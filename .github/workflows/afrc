@@ -1,0 +1,236 @@
+name: AFRC build
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/afrc.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: labrepo
+
+      - name: Load recipes
+        run: |
+          take() {
+            NAME="$2" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              "labrepo/.github/workflows/$1" > "$3"
+            test -s "$3" || { echo "Step not found in $1: $2"; exit 1; }
+          }
+          take lab.yml "Load stable recipe" l1.sh
+          take lab.yml "Add overlap and merge" l2.sh
+          take lab.yml "Add switches" l3.sh
+          take lab.yml "Build base" l4.sh
+          take lab.yml "Build experiments" l5.sh
+          take hitch.yml "Add limit and hitch log" h1.sh
+          bash -e l1.sh
+
+      - name: Get latest MaliBridge
+        run: bash -e s1.sh
+
+      - name: Build MaliBridge layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+          bash -e h1.sh
+
+      - name: Add AFRC
+        run: |
+          cat > afrc.py <<'EOF'
+          def patch(name, pairs):
+              s = open(name).read()
+              for a, b in pairs:
+                  assert s.count(a) == 1, name + ": not found exactly once: " + a
+                  s = s.replace(a, b)
+              open(name, "w").write(s)
+
+          # The driver only takes the request when the extension and its feature are on.
+          a = "ExtList ext(pd, &c);"
+          patch("shim.cpp", [(a, a + r'''
+            {
+              static thread_local VkPhysicalDeviceImageCompressionControlFeaturesEXT icc;
+              bool has = false;
+              for (auto* x = (const VkBaseInStructure*)c.pNext; x; x = x->pNext)
+                has |= x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+              if (!has) {
+                icc = VkPhysicalDeviceImageCompressionControlFeaturesEXT{};
+                icc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+                icc.imageCompressionControl = VK_TRUE;
+                icc.pNext = (void*)c.pNext;
+                c.pNext = &icc;
+              }
+            }
+          ''')])
+
+          code = r'''
+          static PFN_vkCreateImage nImg;
+          static PFN_vkGetDeviceImageMemoryRequirements nDevReq;
+          static PFN_vkGetPhysicalDeviceImageFormatProperties2 nIfp;
+          static PFN_vkGetImageMemoryRequirements gReq;
+          static std::atomic<VkPhysicalDevice> aPd{VK_NULL_HANDLE};
+          static std::mutex aLock;
+          static std::map<std::vector<uint64_t>, uint32_t> aRate;
+          static uint64_t aCount;
+          static double aReal, aRaw;
+
+          static int afrcWant() {
+            static int v = []() {
+              const char* e = getenv("MBSHIM_AFRC");
+              int n = e ? atoi(e) : 0;
+              LOG("pass: afrc wanted bits per channel: %d", n);
+              return n;
+            }();
+            return v;
+          }
+          struct AfrcInfo {
+            VkImageCompressionFixedRateFlagsEXT rate;
+            VkImageCompressionControlEXT ctl;
+            VkImageCreateInfo ci;
+          };
+          static bool afrcFor(const VkImageCreateInfo* ci, AfrcInfo& o) {
+            int want = afrcWant();
+            if (want <= 0) return false;
+            int f = (int)ci->format;
+            if (f != 37 && f != 43 && f != 44 && f != 50) return false;
+            const VkImageUsageFlags no = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            if (ci->imageType != VK_IMAGE_TYPE_2D || ci->tiling != VK_IMAGE_TILING_OPTIMAL ||
+                ci->samples != VK_SAMPLE_COUNT_1_BIT || !(ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+                (ci->usage & no) || ci->extent.width < 128 || ci->extent.height < 128) return false;
+            uint64_t views = 0;
+            for (auto* x = (const VkBaseInStructure*)ci->pNext; x; x = x->pNext) {
+              if (x->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) return false;
+              auto* l = (const VkImageFormatListCreateInfo*)x;
+              for (uint32_t i = 0; i < l->viewFormatCount; i++) views = views * 1000003 + l->pViewFormats[i] + 1;
+            }
+            std::vector<uint64_t> key{(uint64_t)f, ci->usage, ci->flags, views};
+            uint32_t rate = 0;
+            bool known = false;
+            {
+              std::lock_guard<std::mutex> g(aLock);
+              auto it = aRate.find(key);
+              if (it != aRate.end()) { rate = it->second; known = true; }
+            }
+            if (!known) {
+              VkPhysicalDevice pd = aPd.load();
+              if (!pd || !nIfp) return false;
+              VkImageCompressionControlEXT c{};
+              c.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+              c.pNext = ci->pNext;
+              c.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+              VkPhysicalDeviceImageFormatInfo2 q{};
+              q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+              q.pNext = &c;
+              q.format = ci->format;
+              q.type = ci->imageType;
+              q.tiling = ci->tiling;
+              q.usage = ci->usage;
+              q.flags = ci->flags;
+              VkImageCompressionPropertiesEXT cp{};
+              cp.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+              VkImageFormatProperties2 p{};
+              p.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+              p.pNext = &cp;
+              VkResult r = nIfp(pd, &q, &p);
+              uint32_t have = r == VK_SUCCESS ? (uint32_t)cp.imageCompressionFixedRateFlags : 0;
+              int bits = 0;
+              for (int b = want; b >= 1 && !bits; b--) if (have >> (b - 1) & 1) bits = b;
+              for (int b = want + 1; b <= 8 && !bits; b++) if (have >> (b - 1) & 1) bits = b;
+              rate = bits ? 1u << (bits - 1) : 0;
+              LOG("pass: afrc format %d usage 0x%x flags 0x%x: result %d, kind 0x%x, rates 0x%x, using %d bits per channel",
+                  f, (unsigned)ci->usage, (unsigned)ci->flags, (int)r, (unsigned)cp.imageCompressionFlags,
+                  (unsigned)have, bits);
+              std::lock_guard<std::mutex> g(aLock);
+              aRate[key] = rate;
+            }
+            if (!rate) return false;
+            o.rate = rate;
+            o.ctl = VkImageCompressionControlEXT{};
+            o.ctl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+            o.ctl.pNext = ci->pNext;
+            o.ctl.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT;
+            o.ctl.compressionControlPlaneCount = 1;
+            o.ctl.pFixedRateFlags = &o.rate;
+            o.ci = *ci;
+            o.ci.pNext = &o.ctl;
+            return true;
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tImg(VkDevice d, const VkImageCreateInfo* ci,
+              const VkAllocationCallbacks* a, VkImage* out) {
+            HTime t(hImage);
+            AfrcInfo o;
+            if (!afrcFor(ci, o)) return nImg(d, ci, a, out);
+            VkResult r = nImg(d, &o.ci, a, out);
+            if (r != VK_SUCCESS) {
+              LOG("pass: afrc image refused (%d), made without it", (int)r);
+              return nImg(d, ci, a, out);
+            }
+            VkMemoryRequirements m{};
+            if (gReq) gReq(d, *out, &m);
+            std::lock_guard<std::mutex> g(aLock);
+            aCount++;
+            aReal += m.size / 1048576.0;
+            aRaw += (double)ci->extent.width * ci->extent.height * ci->arrayLayers * 4.0 *
+                    (ci->mipLevels > 1 ? 4.0 / 3.0 : 1.0) / 1048576.0;
+            if (!(aCount & (aCount - 1)) || aCount % 500 == 0)
+              LOG("pass: afrc images made %llu: %.0f MiB instead of about %.0f MiB",
+                  (unsigned long long)aCount, aReal, aRaw);
+            return r;
+          }
+          static VKAPI_ATTR void VKAPI_CALL tDevReq(VkDevice d, const VkDeviceImageMemoryRequirements* i,
+              VkMemoryRequirements2* m) {
+            AfrcInfo o;
+            VkDeviceImageMemoryRequirements c = *i;
+            if (afrcFor(i->pCreateInfo, o)) c.pCreateInfo = &o.ci;
+            nDevReq(d, &c, m);
+          }
+          static VKAPI_ATTR VkResult VKAPI_CALL tIfp(VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2* i,
+              VkImageFormatProperties2* p) {
+            aPd = pd;
+            return nIfp(pd, i, p);
+          }
+          '''
+          hook = "static PFN_vkVoidFunction passHook(const char* n, PFN_vkVoidFunction p) {"
+          loop = 'for (const char* w : {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"}) {'
+          patch("placed.h", [
+              (loop, loop.replace('"}) {', '", "VK_EXT_image_compression_control"}) {')),
+              (hook, code + hook +
+               '\n  if (p && eq(n, "vkGetImageMemoryRequirements")) gReq = (PFN_vkGetImageMemoryRequirements)p;'),
+              ("TIM(hImage, vkCreateImage)",
+               'HK("vkCreateImage", nImg, tImg)\n'
+               '  HK("vkGetDeviceImageMemoryRequirements", nDevReq, tDevReq)\n'
+               '  HK("vkGetDeviceImageMemoryRequirementsKHR", nDevReq, tDevReq)\n'
+               '  HK("vkGetPhysicalDeviceImageFormatProperties2", nIfp, tIfp)\n'
+               '  HK("vkGetPhysicalDeviceImageFormatProperties2KHR", nIfp, tIfp)'),
+          ])
+          EOF
+          python3 afrc.py
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build AFRC versions
+        run: |
+          sed -i '/^variant [a-z]/d' l5.sh
+          BASE="MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1 VKBRIDGE_BC_TRANSCODE=0"
+          echo "variant afrc4 \"$BASE MBSHIM_AFRC=4\"" >> l5.sh
+          echo "variant afrc2 \"$BASE MBSHIM_AFRC=2\"" >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish
+        run: |
+          gh release create "afrc-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "AFRC build $GITHUB_RUN_NUMBER" \
+            --notes "Experimental, may crash. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
