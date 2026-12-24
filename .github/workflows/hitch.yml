@@ -1,0 +1,241 @@
+name: Hitch build
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/hitch.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: labrepo
+
+      - name: Load recipes
+        run: |
+          take() {
+            NAME="$1" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              labrepo/.github/workflows/lab.yml > "$2"
+            test -s "$2" || { echo "Step not found in lab.yml: $1"; exit 1; }
+          }
+          take "Load stable recipe" l1.sh
+          take "Add overlap and merge" l2.sh
+          take "Add switches" l3.sh
+          take "Build base" l4.sh
+          take "Build experiments" l5.sh
+          bash -e l1.sh
+
+      - name: Get latest MaliBridge
+        run: bash -e s1.sh
+
+      - name: Build MaliBridge layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+
+      - name: Add limit and hitch log
+        run: |
+          cat > hitch.py <<'EOF'
+          s = open("placed.h").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+
+          # limit
+          a = 'static bool overlapOn() { static bool v = envOn("MBSHIM_OVERLAP", "overlap"); return v; }'
+          rep(a, a + '\nstatic bool limitOn() { static bool v = envOn("MBSHIM_LIMIT", "limit"); return v; }')
+          rep("if (work && (src & (S_ALL | S_CT))) { C[cKeep]++; return 2; }",
+              "if (work && (src & (S_ALL | S_CT))) {\n"
+              "    if (limitOn()) {\n"
+              "      if (dst & S_ALL) s.work = false;\n"
+              "      return 3;\n"
+              "    }\n"
+              "    C[cKeep]++;\n"
+              "    return 2;\n"
+              "  }")
+          rep("nBar1(cb, (VkPipelineStageFlags)S_GFX, (VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,",
+              "nBar1(cb, (VkPipelineStageFlags)(act == 3 ? (S_GFX | S_CT) : S_GFX), "
+              "(VkPipelineStageFlags)(S_FRAG | S_CT), 0, 1, &x,")
+          rep("x[0].srcStageMask = S_GFX;", "x[0].srcStageMask = act == 3 ? (S_GFX | S_CT) : S_GFX;")
+
+          # timers
+          a = "static int heapAlloc(VkDeviceSize size) {"
+          rep(a, r'''
+          #include <atomic>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/prctl.h>
+          #include <time.h>
+          enum { hAlloc, hHeap, hFree, hImage, hGfx, hComp, hSubmit, hFence, hSem, hIdle, hCount };
+          static const char* const hName[hCount] = {"allocate", "of it dma-heap", "free", "create image",
+            "graphics pipeline", "compute pipeline", "submit", "wait fence", "wait semaphore", "wait idle"};
+          static const char* const hWho[3] = {"other", "replay", "encoder"};
+          struct HSlot { std::atomic<uint64_t> n{0}, us{0}; };
+          static HSlot hS[hCount][3];
+          static std::atomic<uint64_t> hMiB{0}, hDisp{0}, hCopy{0};
+          static double hNow() {
+            timespec t{};
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            return t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0;
+          }
+          static int hThread() {
+            static thread_local int k = -1;
+            if (k < 0) {
+              char b[32] = {};
+              prctl(PR_GET_NAME, b);
+              k = !strncmp(b, "vk-replay", 9) ? 1 : !strncmp(b, "vk-enc", 6) ? 2 : 0;
+            }
+            return k;
+          }
+          struct HTime {
+            int s;
+            double t;
+            explicit HTime(int a) : s(a), t(hNow()) {}
+            ~HTime() {
+              HSlot& x = hS[s][hThread()];
+              x.n++;
+              x.us += (uint64_t)((hNow() - t) * 1000.0);
+            }
+          };
+          ''' + a)
+          rep("int fd = heapAlloc(size);",
+              "int fd = -1;\n  {\n    HTime ht(hHeap);\n    fd = heapAlloc(size);\n  }\n  hMiB += size >> 20;")
+          a = "static PFN_vkVoidFunction lowHook(const char* n, PFN_vkVoidFunction p) {"
+          rep(a, r'''
+          static VKAPI_ATTR VkResult VKAPI_CALL timedAllocate(VkDevice d, const VkMemoryAllocateInfo* i,
+              const VkAllocationCallbacks* a, VkDeviceMemory* m) {
+            HTime t(hAlloc);
+            return lowAllocate(d, i, a, m);
+          }
+          ''' + a)
+          rep('return p && eq(n, "vkAllocateMemory") ? (PFN_vkVoidFunction)lowAllocate : p;',
+              'return p && eq(n, "vkAllocateMemory") ? (PFN_vkVoidFunction)timedAllocate : p;')
+          rep("VkResult r = nPipe(d, pc, n, ci, a, out);",
+              "VkResult r;\n  {\n    HTime t(hGfx);\n    r = nPipe(d, pc, n, ci, a, out);\n  }")
+          rep("if (Kind == 0 || Kind == 6) s.openC = true;",
+              "if (Kind == 0) hDisp++;\n        if (Kind == 0 || Kind == 6) s.openC = true;")
+          rep("if (Kind == 1 || Kind == 6) s.openT = true;",
+              "if (Kind == 1) hCopy++;\n        if (Kind == 1 || Kind == 6) s.openT = true;")
+
+          a = "static PFN_vkVoidFunction passHook(const char* n, PFN_vkVoidFunction p) {"
+          rep(a, r'''
+          template <int Slot, int Id, class F> struct Timed;
+          template <int Slot, int Id, class R, class... A> struct Timed<Slot, Id, R (VKAPI_PTR*)(A...)> {
+            static inline R (VKAPI_PTR* next)(A...) = nullptr;
+            static VKAPI_ATTR R VKAPI_CALL call(A... a) {
+              HTime t(Slot);
+              return next(a...);
+            }
+          };
+          ''' + a)
+          a = 'HK("vkQueueSignalReleaseImageANDROID", nSig, tSig)'
+          rep(a, r'''
+          #define TIM(slot, name) if (eq(n, #name) || eq(n, #name "KHR")) { \
+              using T = Timed<slot, __LINE__, PFN_##name>; T::next = (PFN_##name)p; return (PFN_vkVoidFunction)T::call; }
+            TIM(hFree, vkFreeMemory)
+            TIM(hImage, vkCreateImage)
+            TIM(hComp, vkCreateComputePipelines)
+            TIM(hSubmit, vkQueueSubmit)
+            TIM(hSubmit, vkQueueSubmit2)
+            TIM(hFence, vkWaitForFences)
+            TIM(hSem, vkWaitSemaphores)
+            TIM(hIdle, vkQueueWaitIdle)
+            TIM(hIdle, vkDeviceWaitIdle)
+          #undef TIM
+            ''' + a)
+          rep("if (++C[cFrames] == 200) passReport();", "hitchTick();")
+          a = "static VKAPI_ATTR VkResult VKAPI_CALL tSig("
+          rep(a, r'''
+          // One line for every frame that took much longer than usual: what ran during it.
+          static void hitchTick() {
+            static uint64_t n0[hCount][3], u0[hCount][3], passes, mib0, disp0, copy0;
+            static double last, usual = 50, disp = 0, copy = 0, from, lost, sum[hCount][3];
+            static int count, lines;
+            double now = hNow(), ms = now - last;
+            last = now;
+            uint64_t p = C[cPass].load(), dp = p - passes;
+            passes = p;
+            uint64_t dn[hCount][3], du[hCount][3];
+            for (int i = 0; i < hCount; i++)
+              for (int j = 0; j < 3; j++) {
+                uint64_t n = hS[i][j].n.load(), u = hS[i][j].us.load();
+                dn[i][j] = n - n0[i][j];
+                du[i][j] = u - u0[i][j];
+                n0[i][j] = n;
+                u0[i][j] = u;
+              }
+            uint64_t m = hMiB.load(), g = hDisp.load(), c = hCopy.load();
+            uint64_t dm = m - mib0, dg = g - disp0, dc = c - copy0;
+            mib0 = m;
+            disp0 = g;
+            copy0 = c;
+            if (dp < 60 || ms > 5000.0) return;
+            if (!from) from = now;
+            if (ms < 90.0) {
+              usual += (ms - usual) * 0.05;
+              disp += ((double)dg - disp) * 0.05;
+              copy += ((double)dc - copy) * 0.05;
+            } else {
+              count++;
+              lost += ms - usual;
+              char b[900];
+              int k = 0;
+              b[0] = 0;
+              for (int i = 0; i < hCount; i++)
+                for (int j = 0; j < 3; j++) {
+                  sum[i][j] += du[i][j] / 1000.0;
+                  if (du[i][j] < 2000 || k > 800) continue;
+                  k += snprintf(b + k, sizeof b - k, "; %s [%s] %llu x %.0f ms", hName[i], hWho[j],
+                                (unsigned long long)dn[i][j], du[i][j] / 1000.0);
+                }
+              if (lines++ < 250)
+                LOG("pass: hitch %.0f ms (usual %.0f), dispatches %llu (usual %.0f), copies %llu (usual %.0f), new shared memory %llu MiB%s",
+                    ms, usual, (unsigned long long)dg, disp, (unsigned long long)dc, copy, (unsigned long long)dm, b);
+            }
+            if (now - from < 30000.0) return;
+            char b[900];
+            int k = 0;
+            b[0] = 0;
+            for (int i = 0; i < hCount; i++)
+              for (int j = 0; j < 3; j++) {
+                if (sum[i][j] >= 5.0 && k <= 800)
+                  k += snprintf(b + k, sizeof b - k, "; %s [%s] %.0f ms", hName[i], hWho[j], sum[i][j]);
+                sum[i][j] = 0;
+              }
+            LOG("pass: hitch summary of %.0f s: %d hitches, %.0f ms lost, usual frame %.0f ms%s",
+                (now - from) / 1000.0, count, lost, usual, b);
+            from = now;
+            count = 0;
+            lost = 0;
+          }
+          ''' + a)
+          open("placed.h", "w").write(s)
+          EOF
+          python3 hitch.py
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build hitch version
+        run: |
+          sed -i '/^variant [a-z]/d' l5.sh
+          echo 'variant hitch "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1"' >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish
+        run: |
+          gh release create "hitch-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "Hitch build $GITHUB_RUN_NUMBER" \
+            --notes "Experimental, may crash. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
