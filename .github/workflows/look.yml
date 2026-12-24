@@ -11,11 +11,13 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ASEbrahim/MaliBridge.git mb
           cd mb
-          for v in GPU_PROF WAVE32 NO_FP16 SHARED_BARRIER SPIRV_FIX NO_FORCED_ROBUSTNESS HOT_CORES; do
-            echo "== VKBRIDGE_$v: what the docs say"
-            grep -rhE "VKBRIDGE_$v([^A-Z0-9_]|$)" --include='*.md' . | cut -c1-500 | head -n 4 || true
-            echo "-- files"
-            grep -rlE "VKBRIDGE_$v([^A-Z0-9_]|$)" --exclude-dir=.git --exclude='*.md' . | head -n 10 || true
+          for f in server_gpuprof.c server_hwcnt.c server_errata_fp16.c; do
+            echo "== $f: opening comment"
+            head -n 70 "server/$f" | grep -E '^ ?(/\*|\*|//)' | cut -c1-200 || true
+            echo "-- switches it reads"
+            grep -oE '"VKBRIDGE_[A-Z0-9_]+"' "server/$f" | sort -u || true
           done
-          echo "== compat layer files"
-          grep -rliE 'layer_malibridge_compat|VK_LAYER_MALIBRIDGE' --exclude-dir=.git . | head -n 20 || true
+          echo "== built into the layer?"
+          grep -nE 'gpuprof|hwcnt|errata_fp16|spvfix' CMakeLists.txt host/build_layer.cmake host/CMakeLists.txt | cut -c1-160 | head -n 30 || true
+          echo "== used by the layer?"
+          grep -nE 'gpuprof|hwcnt|fp16' layer/layer.cpp | cut -c1-160 | head -n 20 || true
