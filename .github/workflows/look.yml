@@ -11,13 +11,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ASEbrahim/MaliBridge.git mb
           cd mb
-          for f in server_gpuprof.c server_hwcnt.c server_errata_fp16.c; do
-            echo "== $f: opening comment"
-            head -n 70 "server/$f" | grep -E '^ ?(/\*|\*|//)' | cut -c1-200 || true
-            echo "-- switches it reads"
-            grep -oE '"VKBRIDGE_[A-Z0-9_]+"' "server/$f" | sort -u || true
+          for v in BC_TX_BUDGET BC_SMALL_DECODE BC_FAST BC_TRANSCODE BC_ONE_DISPATCH; do
+            echo "== VKBRIDGE_$v"
+            grep -rlE "VKBRIDGE_$v([^A-Z0-9_]|$)" server layer | head -n 6 || true
+            grep -rhE -A4 "VKBRIDGE_$v([^A-Z0-9_]|$)" server layer --include='*.c' --include='*.h' --include='*.cpp' \
+              | grep -E '^ *(/\*|\*|//)' | cut -c1-220 | awk '!seen[$0]++' | head -n 14 || true
           done
-          echo "== built into the layer?"
-          grep -nE 'gpuprof|hwcnt|errata_fp16|spvfix' CMakeLists.txt host/build_layer.cmake host/CMakeLists.txt | cut -c1-160 | head -n 30 || true
-          echo "== used by the layer?"
-          grep -nE 'gpuprof|hwcnt|fp16' layer/layer.cpp | cut -c1-160 | head -n 20 || true
+          
