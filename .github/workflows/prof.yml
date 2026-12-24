@@ -44,29 +44,248 @@ jobs:
           bash -e l2.sh
           bash -e l3.sh
 
+      - name: Add profiler
+        run: |
+          cat > prof.py <<'EOF'
+          s = open("placed.h").read()
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, "not found exactly once: " + a
+              s = s.replace(a, b)
+          rep("const PipeI* pipe;",
+              "const PipeI* pipe;\n"
+              "  struct Prof* prof;\n"
+              "  uint32_t nd, nc, nx, nb, pw, ph, pf, pa;")
+          a = "static uint32_t fmtBytes(uint32_t f) {"
+          rep(a, r'''
+          #include <time.h>
+          // GPU time of every render pass, and of the work between passes, from timestamps.
+          struct Span { uint64_t key; uint32_t draws, barriers; };
+          struct Prof { VkQueryPool pool; uint32_t n; std::vector<Span> sp; };
+          struct Sum { uint64_t n, ticks, draws, barriers; };
+          static const uint32_t P_MAX = 1024;
+          static std::atomic<bool> profOn{false};
+          static std::atomic<VkDevice> profDev{VK_NULL_HANDLE};
+          static std::mutex pLock;
+          static std::unordered_map<VkCommandBuffer, Prof> pMap;
+          static std::unordered_map<uint64_t, Sum> pSum;
+          static uint64_t pRead, pMissed, pCut, tick0, tick1;
+          static double wall0, wall1;
+          static PFN_vkGetDeviceProcAddr gGdpa;
+          static PFN_vkCreateQueryPool gMake;
+          static PFN_vkCmdResetQueryPool gReset;
+          static PFN_vkCmdWriteTimestamp gStamp;
+          static PFN_vkCmdWriteTimestamp2 gStamp2;
+          static PFN_vkGetQueryPoolResults gGet;
+
+          static double nowMs() {
+            timespec t{};
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            return t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0;
+          }
+          static void profGrab(const char* n, PFN_vkVoidFunction p) {
+            if (!p) return;
+            if (eq(n, "vkGetDeviceProcAddr")) gGdpa = (PFN_vkGetDeviceProcAddr)p;
+            if (eq(n, "vkCreateQueryPool")) gMake = (PFN_vkCreateQueryPool)p;
+            if (eq(n, "vkCmdResetQueryPool")) gReset = (PFN_vkCmdResetQueryPool)p;
+            if (eq(n, "vkCmdWriteTimestamp")) gStamp = (PFN_vkCmdWriteTimestamp)p;
+            if (eq(n, "vkCmdWriteTimestamp2") || eq(n, "vkCmdWriteTimestamp2KHR"))
+              gStamp2 = (PFN_vkCmdWriteTimestamp2)p;
+            if (eq(n, "vkGetQueryPoolResults")) gGet = (PFN_vkGetQueryPoolResults)p;
+          }
+          static bool profReady() {
+            VkDevice d = profDev.load();
+            if (d && gGdpa) {
+              if (!gMake) gMake = (PFN_vkCreateQueryPool)gGdpa(d, "vkCreateQueryPool");
+              if (!gReset) gReset = (PFN_vkCmdResetQueryPool)gGdpa(d, "vkCmdResetQueryPool");
+              if (!gStamp && !gStamp2) gStamp = (PFN_vkCmdWriteTimestamp)gGdpa(d, "vkCmdWriteTimestamp");
+              if (!gGet) gGet = (PFN_vkGetQueryPoolResults)gGdpa(d, "vkGetQueryPoolResults");
+            }
+            bool ok = d && gMake && gReset && (gStamp || gStamp2) && gGet;
+            LOG("pass: prof functions: device %d, make %d, reset %d, stamp %d, stamp2 %d, get %d: %s",
+                d ? 1 : 0, gMake ? 1 : 0, gReset ? 1 : 0, gStamp ? 1 : 0, gStamp2 ? 1 : 0, gGet ? 1 : 0,
+                ok ? "ready" : "cannot measure");
+            return ok;
+          }
+          static bool stamp(VkCommandBuffer cb, Prof& p) {
+            if (p.n >= P_MAX) return false;
+            if (gStamp) gStamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, p.n);
+            else gStamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p.pool, p.n);
+            p.n++;
+            return true;
+          }
+          static void profCollect(Prof& p) {
+            if (p.n < 2) { p.n = 0; p.sp.clear(); return; }
+            std::vector<uint64_t> v(p.n);
+            VkResult r = gGet(profDev.load(), p.pool, 0, p.n, v.size() * 8, v.data(), 8, VK_QUERY_RESULT_64_BIT);
+            double now = nowMs();
+            std::lock_guard<std::mutex> g(pLock);
+            if (r == VK_SUCCESS) {
+              pRead++;
+              for (size_t i = 0; i + 1 < v.size() && i < p.sp.size(); i++) {
+                Sum& m = pSum[p.sp[i].key];
+                m.n++;
+                m.draws += p.sp[i].draws;
+                m.barriers += p.sp[i].barriers;
+                if (v[i + 1] > v[i]) m.ticks += v[i + 1] - v[i];
+              }
+              if (v.back() > tick1) {
+                if (!tick0) { tick0 = v.back(); wall0 = now; }
+                tick1 = v.back();
+                wall1 = now;
+              }
+            } else {
+              pMissed++;
+            }
+            p.n = 0;
+            p.sp.clear();
+          }
+          static void profBegin(VkCommandBuffer cb, CbS& s, const VkCommandBufferBeginInfo* bi) {
+            if (!profOn.load() || bi->pInheritanceInfo ||
+                (bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) return;
+            Prof* p;
+            {
+              std::lock_guard<std::mutex> g(pLock);
+              p = &pMap[cb];
+            }
+            if (!p->pool) {
+              VkQueryPoolCreateInfo ci{};
+              ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+              ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+              ci.queryCount = P_MAX;
+              if (gMake(profDev.load(), &ci, nullptr, &p->pool) != VK_SUCCESS) { p->pool = VK_NULL_HANDLE; return; }
+            } else {
+              profCollect(*p);
+            }
+            gReset(cb, p->pool, 0, P_MAX);
+            stamp(cb, *p);
+            s.prof = p;
+          }
+          static void profBetween(VkCommandBuffer cb, CbS& s) {
+            if (stamp(cb, *s.prof))
+              s.prof->sp.push_back(Span{(uint64_t)((s.nc ? 1 : 0) | (s.nx ? 2 : 0)), s.nc + s.nx, s.nb});
+            else pCut++;
+            s.nc = s.nx = s.nb = s.nd = 0;
+          }
+          static void profPassBegin(VkCommandBuffer cb, CbS& s, const VkRenderingInfo* ri) {
+            if (!s.prof) return;
+            profBetween(cb, s);
+            s.pw = ri->renderArea.extent.width;
+            s.ph = ri->renderArea.extent.height;
+            s.pf = s.pa = 0;
+            std::lock_guard<std::mutex> g(tLock);
+            auto add = [&](VkImageView v) {
+              if (!v) return;
+              if (!s.pa) {
+                auto it = tView.find(v);
+                if (it != tView.end()) s.pf = it->second.fmt;
+              }
+              s.pa++;
+            };
+            for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) add(ri->pColorAttachments[i].imageView);
+            if (ri->pDepthAttachment) add(ri->pDepthAttachment->imageView);
+          }
+          static void profPassEnd(VkCommandBuffer cb, CbS& s) {
+            if (!s.prof) return;
+            uint64_t many = s.nd >= 10 ? 2 : s.nd >= 2 ? 1 : 0;
+            uint64_t key = (1ull << 63) | ((uint64_t)(s.pw & 0x3fff) << 46) | ((uint64_t)(s.ph & 0x3fff) << 32) |
+                           ((uint64_t)(s.pf & 0xffff) << 16) | ((uint64_t)(s.pa & 0xff) << 8) | many;
+            if (stamp(cb, *s.prof)) s.prof->sp.push_back(Span{key, s.nd, 0});
+            else pCut++;
+            s.nc = s.nx = s.nb = s.nd = 0;
+          }
+          static void profTick() {
+            static double sceneFrom, reportFrom;
+            static uint64_t passes, frames;
+            static int low;
+            static bool tried;
+            double now = nowMs();
+            uint64_t p = C[cPass].load(), dp = p - passes;
+            passes = p;
+            low = dp < 60 ? low + 1 : 0;
+            if (low >= 30) { sceneFrom = 0; return; }
+            if (low >= 5) return;
+            if (!sceneFrom) sceneFrom = now;
+            if (!profOn.load()) {
+              if (tried || now - sceneFrom < 30000.0) return;
+              tried = true;
+              if (profReady()) { profOn = true; reportFrom = now; frames = 0; }
+              return;
+            }
+            frames++;
+            if (now - reportFrom < 10000.0) return;
+            std::vector<std::pair<uint64_t, Sum>> v;
+            uint64_t rd, ms, cut;
+            double ns;
+            {
+              std::lock_guard<std::mutex> g(pLock);
+              v.assign(pSum.begin(), pSum.end());
+              pSum.clear();
+              rd = pRead; ms = pMissed; cut = pCut;
+              pRead = pMissed = pCut = 0;
+              ns = tick1 > tick0 ? (wall1 - wall0) * 1000000.0 / (double)(tick1 - tick0) : 0.0;
+            }
+            double f = (double)frames, wall = (now - reportFrom) / f;
+            reportFrom = now;
+            frames = 0;
+            uint64_t all = 0;
+            for (auto& e : v) all += e.second.ticks;
+            double k = ns / 1000000.0 / f, total = all * k;
+            LOG("pass: prof frame %.1f ms, measured GPU work %.1f ms a frame; command buffers read %llu, missed %llu, cut %llu; tick %.3f ns",
+                wall, total, (unsigned long long)rd, (unsigned long long)ms, (unsigned long long)cut, ns);
+            std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, Sum>& x, const std::pair<uint64_t, Sum>& y) {
+              return x.second.ticks > y.second.ticks;
+            });
+            static const char* const between[4] = {"barriers or nothing", "compute", "copies and clears", "compute and copies"};
+            static const char* const many[3] = {"0-1 draw", "2-9 draws", "10+ draws"};
+            int shown = 0;
+            for (auto& e : v) {
+              uint64_t key = e.first;
+              Sum& m = e.second;
+              double t = m.ticks * k, share = all ? 100.0 * m.ticks / all : 0.0;
+              if (!(key >> 63)) {
+                LOG("pass: prof between [%s]: %.2f ms (%.0f %%), %.1f spans, %.1f jobs, %.1f barriers",
+                    between[key & 3], t, share, m.n / f, m.draws / f, m.barriers / f);
+              } else if (shown++ < 14) {
+                LOG("pass: prof pass %ux%u fmt %u att %u [%s]: %.2f ms (%.0f %%), %.1f passes, %.1f draws",
+                    (unsigned)((key >> 46) & 0x3fff), (unsigned)((key >> 32) & 0x3fff),
+                    (unsigned)((key >> 16) & 0xffff), (unsigned)((key >> 8) & 0xff), many[key & 3],
+                    t, share, m.n / f, m.draws / f);
+              }
+            }
+          }
+          ''' + a)
+          rep("static PFN_vkVoidFunction passHook(const char* n, PFN_vkVoidFunction p) {",
+              "static PFN_vkVoidFunction passHook(const char* n, PFN_vkVoidFunction p) {\n  profGrab(n, p);")
+          rep("VkResult r = nView(d, ci, a, out);", "VkResult r = nView(d, ci, a, out);\n  profDev = d;")
+          rep("return nBeginCb(cb, bi);",
+              "VkResult r = nBeginCb(cb, bi);\n"
+              "  if (r == VK_SUCCESS) profBegin(cb, s, bi);\n"
+              "  return r;")
+          rep("return nEndCb(cb);",
+              "if (cs(cb).prof) profBetween(cb, cs(cb));\n"
+              "  return nEndCb(cb);")
+          rep("    s.logical = true;\n    nBeginDyn(cb, ri);\n    return;",
+              "    s.logical = true;\n    profPassBegin(cb, s, ri);\n    nBeginDyn(cb, ri);\n    return;")
+          rep("    nEndDyn(cb);\n    return;", "    nEndDyn(cb);\n    profPassEnd(cb, s);\n    return;")
+          rep("onDraw(cb, s);", "s.nd++;\n        onDraw(cb, s);")
+          rep("C[cOut]++;", "C[cOut]++;\n  s.nb++;")
+          rep("if (Kind == 0 || Kind == 6) s.openC = true;",
+              "if (Kind == 0) s.nc++;\n        if (Kind == 0 || Kind == 6) s.openC = true;")
+          rep("if (Kind == 1 || Kind == 6) s.openT = true;",
+              "if (Kind == 1) s.nx++;\n        if (Kind == 1 || Kind == 6) s.openT = true;")
+          rep("if (++C[cFrames] == 200) passReport();", "profTick();")
+          open("placed.h", "w").write(s)
+          EOF
+          python3 prof.py
+
       - name: Build base
         run: bash -e l4.sh
-
-      - name: Is the profiler inside
-        run: |
-          LIB=$(find out -name 'libVkLayer_malibridge_compat.so' | head -n 1)
-          test -n "$LIB" || { echo "Layer not found in out/"; ls -l out; exit 1; }
-          echo "== messages about profiling"
-          strings -a "$LIB" | grep -i 'prof' | cut -c1-200 | head -n 40 || true
-          echo "== answer"
-          if grep -qa 'VKBRIDGE_GPU_PROF' "$LIB"; then
-            echo "YES: the profiler is in the layer"
-          else
-            echo "NO: the profiler is not in the layer"
-            echo "== how the layer is built"
-            grep -rnE 'server_emu\.c|server_errata\.c' mb --include='CMakeLists.txt' --include='*.cmake' --include='Makefile' | head -n 10 || true
-            exit 1
-          fi
 
       - name: Build profiler version
         run: |
           sed -i '/^variant [a-z]/d' l5.sh
-          echo 'variant prof "VKBRIDGE_GPU_PROF=1"' >> l5.sh
+          echo 'variant prof "MBSHIM_PROF=1"' >> l5.sh
           bash -e l5.sh
 
       - name: Publish
