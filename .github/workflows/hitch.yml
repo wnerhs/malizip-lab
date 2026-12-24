@@ -231,7 +231,7 @@ jobs:
       - name: Build hitch version
         run: |
           sed -i '/^variant [a-z]/d' l5.sh
-          echo 'variant hitch "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1"' >> l5.sh
+          echo 'variant decode "MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1 VKBRIDGE_BC_TRANSCODE=0"' >> l5.sh
           bash -e l5.sh
 
       - name: Publish
