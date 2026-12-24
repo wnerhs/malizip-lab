@@ -1,0 +1,76 @@
+name: Prof build
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/prof.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: labrepo
+
+      - name: Load recipes
+        run: |
+          take() {
+            NAME="$1" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              labrepo/.github/workflows/lab.yml > "$2"
+            test -s "$2" || { echo "Step not found in lab.yml: $1"; exit 1; }
+          }
+          take "Load stable recipe" l1.sh
+          take "Add overlap and merge" l2.sh
+          take "Add switches" l3.sh
+          take "Build base" l4.sh
+          take "Build experiments" l5.sh
+          bash -e l1.sh
+
+      - name: Get latest MaliBridge
+        run: bash -e s1.sh
+
+      - name: Build MaliBridge layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Is the profiler inside
+        run: |
+          LIB=$(find out -name 'libVkLayer_malibridge_compat.so' | head -n 1)
+          test -n "$LIB" || { echo "Layer not found in out/"; ls -l out; exit 1; }
+          echo "== messages about profiling"
+          strings -a "$LIB" | grep -i 'prof' | cut -c1-200 | head -n 40 || true
+          echo "== answer"
+          if grep -qa 'VKBRIDGE_GPU_PROF' "$LIB"; then
+            echo "YES: the profiler is in the layer"
+          else
+            echo "NO: the profiler is not in the layer"
+            echo "== how the layer is built"
+            grep -rnE 'server_emu\.c|server_errata\.c' mb --include='CMakeLists.txt' --include='*.cmake' --include='Makefile' | head -n 10 || true
+            exit 1
+          fi
+
+      - name: Build profiler version
+        run: |
+          sed -i '/^variant [a-z]/d' l5.sh
+          echo 'variant prof "VKBRIDGE_GPU_PROF=1"' >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish
+        run: |
+          gh release create "prof-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" LAB-*.zip --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "Prof build $GITHUB_RUN_NUMBER" \
+            --notes "Measurement only. Built from https://github.com/$STABLE and https://github.com/$REPO/tree/$SHA (GPL-3.0-or-later)."
