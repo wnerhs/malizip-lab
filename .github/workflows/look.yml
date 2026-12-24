@@ -11,9 +11,11 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ASEbrahim/MaliBridge.git mb
           cd mb
-          echo "== version"
-          git log -1 --format='%h %ad'
-          echo "== where Performance Plus is"
-          grep -rniE 'perf(ormance)?[ _-]?plus' --include='*' . | grep -v '^./.git/' | cut -c1-220 | head -n 60 || true
-          echo "== switches"
-          grep -rhoE 'VKBRIDGE_[A-Z0-9_]+' --exclude-dir=.git . | sort | uniq -c | sort -rn | head -n 90 || true
+          for v in GPU_PROF WAVE32 NO_FP16 SHARED_BARRIER SPIRV_FIX NO_FORCED_ROBUSTNESS HOT_CORES; do
+            echo "== VKBRIDGE_$v: what the docs say"
+            grep -rhE "VKBRIDGE_$v([^A-Z0-9_]|$)" --include='*.md' . | cut -c1-500 | head -n 4 || true
+            echo "-- files"
+            grep -rlE "VKBRIDGE_$v([^A-Z0-9_]|$)" --exclude-dir=.git --exclude='*.md' . | head -n 10 || true
+          done
+          echo "== compat layer files"
+          grep -rliE 'layer_malibridge_compat|VK_LAYER_MALIBRIDGE' --exclude-dir=.git . | head -n 20 || true
