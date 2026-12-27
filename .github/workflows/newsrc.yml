@@ -1,0 +1,47 @@
+name: New source simple
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/newsrc.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REF: v0.5.8
+    steps:
+      - name: Source (release + layer)
+        run: |
+          TAR=MaliBridge-v0.5.8-bridge-source.tar.gz
+          gh release download v0.5.9 -R ASEbrahim/MaliBridge -p $TAR
+          mkdir mb && tar -xzf $TAR -C mb --strip-components=1
+          git init -q old
+          git -C old fetch -q --depth 1 https://github.com/ASEbrahim/MaliBridge.git 721b07554100d719b79a8929b1ee2237172e7998
+          git -C old checkout -q FETCH_HEAD
+          cp -r old/layer mb/
+          echo 'enable_language(CXX)' >> mb/CMakeLists.txt
+          sed -n '/^file(GLOB LAYER_SOURCES/,/^set(LAYER_JSON_PATH/{/^set(LAYER_JSON_PATH/!p}' old/CMakeLists.txt >> mb/CMakeLists.txt
+          git clone -q --depth 1 https://github.com/${{ github.repository_owner }}/malizip.git stable
+
+      - name: Build layer
+        run: |
+          yq -r '.jobs.build.steps[] | select(.name == "Build MaliBridge layer") | .run' stable/.github/workflows/build.yml > a.sh
+          test -s a.sh
+          bash -e a.sh
+
+      - name: Shim and zip
+        run: |
+          for n in "Write shim" "Add placed maps" "Build shim and zip"; do
+            N="$n" yq -r '.jobs.build.steps[] | select(.name == strenv(N)) | .run' stable/.github/workflows/build.yml > s.sh
+            test -s s.sh
+            bash -e s.sh
+          done
+
+      - name: Publish
+        run: |
+          tar czf source.tar.gz --exclude=.git mb shim.cpp placed.h stable/.github
+          gh release create "new-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" MaliBridge-*.zip source.tar.gz \
+            --prerelease --repo "$GITHUB_REPOSITORY" --title "New source test" \
+            --notes "Untested. MaliBridge by ASEbrahim, GPL-3.0-or-later. Source attached."
