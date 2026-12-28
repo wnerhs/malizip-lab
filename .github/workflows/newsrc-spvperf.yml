@@ -1,0 +1,292 @@
+name: New source tuned
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/newsrc.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PACK_NAME: AToolsBridge-new
+      PACK_AUTHOR: Unofficial community build
+      PACK_TEXT: "Unofficial modified build with MaliBridge by ASEbrahim at its core - https://github.com/ASEbrahim/MaliBridge (GPL-3.0-or-later)"
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+      LAB: ${{ github.repository_owner }}/malizip-lab
+    steps:
+      - name: Load recipes
+        run: |
+          git clone --depth 1 "https://github.com/$LAB.git" labrepo
+          take() {
+            NAME="$2" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              "labrepo/.github/workflows/$1" > "$3"
+            test -s "$3" || { echo "Step not found in $1: $2"; exit 1; }
+          }
+          take lab.yml "Load stable recipe" l1.sh
+          take lab.yml "Add overlap and merge" l2.sh
+          take lab.yml "Add switches" l3.sh
+          take lab.yml "Build base" l4.sh
+          take lab.yml "Build experiments" l5.sh
+          take hitch.yml "Add limit and hitch log" h1.sh
+          take afrc.yml "Add AFRC" a1.sh
+          bash -e l1.sh
+
+      - name: Get new source (release + layer)
+        run: |
+          SHA=721b07554100d719b79a8929b1ee2237172e7998
+          TAR=MaliBridge-v0.5.8-bridge-source.tar.gz
+          gh release download v0.5.9 -R "$REPO" -p "$TAR" --clobber
+          echo "efae91e6ba7a0dd093c9c7c7682b08f072d1fca16b3431018de2d1bfddeb99a1  $TAR" | sha256sum -c -
+          mkdir mb && tar -xzf "$TAR" -C mb --strip-components=1
+          git init -q old
+          git -C old fetch -q --depth 1 "https://github.com/$REPO.git" "$SHA"
+          git -C old checkout -q FETCH_HEAD
+          cp -r old/layer mb/
+          echo 'enable_language(CXX)' >> mb/CMakeLists.txt
+          sed -n '/^file(GLOB LAYER_SOURCES/,/^set(LAYER_JSON_PATH/{/^set(LAYER_JSON_PATH/!p}' old/CMakeLists.txt >> mb/CMakeLists.txt
+          echo "REF=v0.5.8" >> "$GITHUB_ENV"
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+
+      - name: Apply Turnip-like SPIR-V performance experiment
+        run: |
+          cat > turnip-spvperf.patch <<'MALI_SPVPERF_PATCH'
+          --- a/server/nmsenc_xform.h
+          +++ b/server/nmsenc_xform.h
+          @@ -7,6 +7,8 @@
+           #endif
+           /* The exact-output rewrite of an NMS encoder module (nmsenc_xform.cpp): 0 and *out (malloc'd) on success, -1 with err filled. */
+           int vkb_nmsenc_transform(const uint32_t *code, size_t bytes, uint32_t **out, size_t *out_bytes, char *err, size_t errn);
+          +/* Experimental general-purpose SPIR-V performance pass. Returns a new validated module, or -1 without changing the input. */
+          +int vkb_spv_perf_optimize(const uint32_t *code, size_t bytes, uint32_t **out, size_t *out_bytes, char *err, size_t errn);
+           /* C2a: the rewritten encoder (vkb_nmsenc_transform's output) with its one store to the location-0 output passed through an imported
+            * 'mb_tx' (the BC block in, the native block out; out_words 4 = uvec4, 2 = uvec2), linked with our library (lib: a Linkage module
+            * exporting mb_tx, server/bc_spv.h) by SPIRV-Tools' linker, validated; NO optimizer after the link (it inlines and promotes our
+          --- a/server/nmsenc_xform.cpp
+          +++ b/server/nmsenc_xform.cpp
+          @@ -456,6 +456,39 @@
+          
+           } // namespace
+          
+          +/* A deliberately conservative general-purpose pass for the Mali backend. This is not IR3:
+          + * it optimizes Vulkan SPIR-V before the proprietary Mali compiler sees it. The caller only
+          + * keeps a validated result that is smaller than the input, so this experiment cannot silently
+          + * increase shader code size. */
+          +extern "C" int vkb_spv_perf_optimize(const uint32_t *code, size_t bytes, uint32_t **out, size_t *out_bytes, char *err, size_t errn)
+          +{
+          +    auto fail = [&](const char *why) {
+          +        if (err && errn) snprintf(err, errn, "%s", why);
+          +        return -1;
+          +    };
+          +    if (!code || bytes < 20 || (bytes & 3)) return fail("invalid SPIR-V input");
+          +    spvtools::Optimizer opt(SPV_ENV_UNIVERSAL_1_6);
+          +    std::string msgs;
+          +    opt.SetMessageConsumer([&msgs](spv_message_level_t lvl, const char *, const spv_position_t &, const char *m) {
+          +        if (lvl <= SPV_MSG_ERROR) { msgs += m; msgs += '\n'; }
+          +    });
+          +    opt.RegisterPerformancePasses();
+          +    spvtools::OptimizerOptions oo;
+          +    oo.set_run_validator(true);
+          +    Words result;
+          +    if (!opt.Run(code, bytes / 4, &result, oo)) {
+          +        if (err && errn) snprintf(err, errn, "performance optimization/validation failed: %.180s", msgs.c_str());
+          +        return -1;
+          +    }
+          +    if (result.empty() || result.size() >= bytes / 4) return fail("no code-size reduction");
+          +    uint32_t *copy = (uint32_t *)malloc(result.size() * sizeof(uint32_t));
+          +    if (!copy) return fail("out of memory");
+          +    memcpy(copy, result.data(), result.size() * sizeof(uint32_t));
+          +    *out = copy;
+          +    *out_bytes = result.size() * sizeof(uint32_t);
+          +    return 0;
+          +}
+          +
+           extern "C" int vkb_nmsenc_fuse(const uint32_t *enc, size_t enc_bytes, const uint32_t *lib, size_t lib_bytes, unsigned out_words, uint32_t **out,
+                                          size_t *out_bytes, char *err, size_t errn)
+           {
+          --- a/server/nmsenc_xform_stub.c
+          +++ b/server/nmsenc_xform_stub.c
+          @@ -4,6 +4,12 @@
+           #ifndef VKB_HAVE_SPVTOOLS
+           #include "nmsenc_xform.h"
+           #include <stdio.h>
+          +int vkb_spv_perf_optimize(const uint32_t *code, size_t bytes, uint32_t **out, size_t *out_bytes, char *err, size_t errn)
+          +{
+          +    (void)code, (void)bytes, (void)out, (void)out_bytes;
+          +    if (err && errn) snprintf(err, errn, "this build has no SPIRV-Tools");
+          +    return -1;
+          +}
+           int vkb_nmsenc_transform(const uint32_t *code, size_t bytes, uint32_t **out, size_t *out_bytes, char *err, size_t errn)
+           {
+               (void)code, (void)bytes, (void)out, (void)out_bytes;
+          --- a/server/server_spvfix.c
+          +++ b/server/server_spvfix.c
+          @@ -74,6 +74,7 @@
+           #include "server_emu.h"
+           #include "server_errata.h"
+           #include "server_nmsenc.h"
+          +#include "nmsenc_xform.h"
+           #include "spirv_selarr.h"
+           #include "spirv_spillremat.h"
+           #include "spirv_pervertex.h"
+          @@ -148,6 +149,8 @@
+               uint64_t refused[64];  /* refused compute pipelines already named (module ^ specialization hash; under lock) */
+               unsigned nrefused;
+               int fixes;           /* VKBRIDGE_SPIRV_FIX: the composites, per-vertex blocks, YCbCr samplers */
+          +    int spvperf;         /* VKBRIDGE_SPV_PERF: SPIRV-Tools performance passes; validated and kept only if smaller */
+          +    unsigned long spvperf_seen, spvperf_changed, spvperf_saved_words, spvperf_failed;
+               int pervertex_fold;  /* the per-vertex block fold (off on Arm's driverID over a GPU that is not Arm's: Maleoon) */
+               int shl;             /* VKBRIDGE_SHL_BARRIER: barriers after constant left shifts */
+               int wgzero;          /* VKBRIDGE_WG_ZERO: workgroup variable initializers done by one invocation */
+          @@ -1336,6 +1339,27 @@
+                   free(c1);
+                   c1 = c2, s1 = s2;
+               }
+          +    /* General SPIR-V performance optimization (experimental, opt-in). Run after correctness
+          +     * rewrites so the optimizer sees the exact program the Mali compiler would otherwise receive. */
+          +    if (f->spvperf) {
+          +        const uint32_t *src = c1 ? c1 : code;
+          +        size_t src_size = c1 ? s1 : size, opt_size = 0;
+          +        uint32_t *opt = NULL;
+          +        char err[256] = "";
+          +        __atomic_add_fetch(&f->spvperf_seen, 1, __ATOMIC_RELAXED);
+          +        if (vkb_spv_perf_optimize(src, src_size, &opt, &opt_size, err, sizeof(err)) == 0) {
+          +            if (opt_size < src_size) {
+          +                __atomic_add_fetch(&f->spvperf_changed, 1, __ATOMIC_RELAXED);
+          +                __atomic_add_fetch(&f->spvperf_saved_words, (src_size - opt_size) / 4, __ATOMIC_RELAXED);
+          +                free(c1);
+          +                c1 = opt;
+          +                s1 = opt_size;
+          +                vkb_errata_spv_origin(c1, s1, code, size);
+          +            } else free(opt);
+          +        } else if (err[0] && strcmp(err, "no code-size reduction")) {
+          +            __atomic_add_fetch(&f->spvperf_failed, 1, __ATOMIC_RELAXED);
+          +        }
+          +    }
+               if (c1) *out_size = s1;
+               return c1;
+           }
+          @@ -1368,7 +1392,7 @@
+           {
+               int pervertex = (st->stage & (VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                                             VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != 0;
+          -    if (!f->shl && !f->shm && !f->lock_auto && !f->wave32 && !f->wave32_audit && !f->subst && !f->nmsenc && !f->wginit && !f->wgzero && !f->wlsguard && !f->remat && !f->rssbo && !f->rimage && !f->hclamp && !f->livesamples && !f->tesslvl && !f->lowva && !f->primid && !f->uhalf && !f->uhalf_imitate && !f->w3sel && !f->sprm && !f->re4cull && !(f->fixes && pervertex)) return;
+          +    if (!f->shl && !f->shm && !f->lock_auto && !f->wave32 && !f->wave32_audit && !f->subst && !f->nmsenc && !f->wginit && !f->wgzero && !f->wlsguard && !f->remat && !f->rssbo && !f->rimage && !f->hclamp && !f->livesamples && !f->tesslvl && !f->lowva && !f->primid && !f->uhalf && !f->uhalf_imitate && !f->w3sel && !f->sprm && !f->re4cull && !f->spvperf && !(f->fixes && pervertex)) return;
+               for (VkBaseInStructure *b = (VkBaseInStructure *)st->pNext; b; b = (VkBaseInStructure *)b->pNext) {
+                   if (b->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
+                   VkShaderModuleCreateInfo *mi = (VkShaderModuleCreateInfo *)b;
+          @@ -1911,6 +1935,14 @@
+               /* re8va: only when asked for (VKBRIDGE_RE8VA=count|guard, a diagnosis probe): it adds a test before every raw-address write */
+               struct vkb_lowva *lowva = vkb_lowva_create(t);
+               int nmsenc = vkb_nmsenc_wanted(p.vendorID);
+          +    const char *spvperf_env = vkb_srv_env("VKBRIDGE_SPV_PERF");
+          +#ifdef VKB_HAVE_SPVTOOLS
+          +    int spvperf = spvperf_env && *spvperf_env && strcmp(spvperf_env, "0") != 0;
+          +#else
+          +    int spvperf = 0;
+          +    if (spvperf_env && *spvperf_env && strcmp(spvperf_env, "0") != 0)
+          +        VKB_WARN("device %u: VKBRIDGE_SPV_PERF requested but this build has no SPIRV-Tools", t->id);
+          +#endif
+               const char *ls_env = vkb_srv_env("VKBRIDGE_SPV_LIVE_SAMPLES");
+               int lsm = ls_env && *ls_env && strcmp(ls_env, "0") != 0;
+               const char *rs_env = vkb_srv_env("VKBRIDGE_SPV_ROBUST_SSBO");
+          @@ -1920,7 +1952,7 @@
+               const char *ri_env = vkb_srv_env("VKBRIDGE_SPV_ROBUST_IMAGE");
+               int rim = !ri_env || !*ri_env || !strcmp(ri_env, "0") ? 0 : !strcmp(ri_env, "2") || !strcmp(ri_env, "comp") ? 2 :
+                         !strcmp(ri_env, "3") || !strcmp(ri_env, "gfx") ? 3 : 1;
+          -    int spv = re4c || rim || hcl || lsm || rss || on || shl || wginit || wls || shm || w32 || w32_audit || subst || nmsenc || wgz || rmt || tlc || inl || pid || uhalf || uhalf_imi || w3sel || sprm || lowva || lock_auto;
+          +    int spv = re4c || rim || hcl || lsm || rss || on || shl || wginit || wls || shm || w32 || w32_audit || subst || nmsenc || wgz || rmt || tlc || inl || pid || uhalf || uhalf_imi || w3sel || sprm || lowva || lock_auto || spvperf;
+               /* Installed on every GPU: the sampler and layout hooks count YCbCr samplers for the failure
+                * line (they run when such objects are made, never per frame); the module and pipeline hooks
+                * only where a SPIR-V change is on (they keep copies of every module). */
+          @@ -2030,6 +2062,7 @@
+               f->lock_auto = lock_auto;
+               f->subst = subst;
+               f->nmsenc = nmsenc;
+          +    f->spvperf = spvperf;
+               f->dev_id = t->id;
+               pthread_mutex_init(&f->lock, NULL);
+               vkb_dispatch *dt = &t->dt;
+          @@ -2076,6 +2109,7 @@
+                            wls_env && *wls_env ? " (VKBRIDGE_WLS_GUARD)" : wls_learned ? " (learned from this game's GPU faults)" : "", p.limits.maxComputeSharedMemorySize);
+               if (subst) VKB_INFO("device %u: SPIR-V subst on (VKBRIDGE_SPIRV_SUBST): modules named in spv-subst/ replaced", t->id);
+               if (nmsenc) VKB_INFO("device %u: NMS encoder fix on: No Man's Sky's 5 BC encoder modules unrolled when the game makes them (same output; VKBRIDGE_NMSENC=0: off)", t->id);
+          +    if (spvperf) VKB_INFO("device %u: experimental SPIR-V performance passes on (VKBRIDGE_SPV_PERF): validated output kept only when smaller", t->id);
+               if (w32)
+                   VKB_INFO("device %u: wave32 on (VKBRIDGE_WAVE32%s): compute shaders that count on 32-lane subgroups get them emulated "
+                            "(this GPU's are %u wide, %u bytes of shared memory)", t->id, w32_force ? "=force" : "", sgp.subgroupSize, f->shared_limit);
+          @@ -2088,6 +2122,9 @@
+           {
+               vkb_spvfix *f = t->spvfix;
+               if (!f) return;
+          +    if (f->spvperf)
+          +        VKB_INFO("device %u: SPIR-V performance pass totals: %lu modules examined, %lu reduced, %lu words removed, %lu optimizer/validation failures",
+          +                 t->id, f->spvperf_seen, f->spvperf_changed, f->spvperf_saved_words, f->spvperf_failed);
+               if (f->wlsguard && (f->wls_modules || f->wls_left || f->wls_skipped))
+                   VKB_INFO("device %u: wls_guard totals: %lu module(s) %s, %lu Workgroup array accesses bounded, %lu skipped as provably in range, "
+                            "%lu variable(s) padded, %lu module(s) left (first 256 modules counted)", t->id, f->wls_modules,
+          MALI_SPVPERF_PATCH
+          patch -d mb -p1 < turnip-spvperf.patch
+          grep -q 'VKBRIDGE_SPV_PERF' mb/server/server_spvfix.c
+
+      - name: Build upstream layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+          bash -e h1.sh
+          bash -e a1.sh
+
+      - name: Turn off the hitch log
+        run: |
+          python3 - <<'EOF'
+          s = open("placed.h").read()
+          assert s.count("hitchTick();") == 1, "hitch call not found"
+          open("placed.h", "w").write(s.replace("hitchTick();", "C[cFrames]++;"))
+          EOF
+
+      - name: Write notice
+        run: |
+          {
+            echo "$PACK_NAME is an unofficial, modified build with MaliBridge at its core."
+            echo "It is not an official MaliBridge release and is not made or endorsed by its author."
+            echo "MaliBridge by ASEbrahim - https://github.com/ASEbrahim/MaliBridge"
+            echo "Built from the v0.5.8 source release with layer/ from commit $SHA."
+            echo "Changes: layer combined with the newer source, adrenotools packaging, driver shim tuning, experimental validated SPIR-V performance pass (turnip_spvperf variant)."
+            echo "Licence: GPL-3.0-or-later. Source is attached to the release."
+            if [ -f mb/NOTICE ]; then cat mb/NOTICE; fi
+          } > NOTICE.txt
+          cp mb/LICENSE LICENSE.txt
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build packages
+        run: |
+          sed -i -e '/^variant [a-z]/d' \
+            -e "s/LAB-/$PACK_NAME-/g" \
+            -e 's/\.driverVersion=\$n/& | .author=env.PACK_AUTHOR | .description=env.PACK_TEXT/' \
+            -e 's/^\( *\)cp -r out exp$/&\n\1cp NOTICE.txt exp\//' l5.sh
+          SAFE="MBSHIM_OVERLAP=1 MBSHIM_MERGE=1"
+          FAST="$SAFE MBSHIM_LIMIT=1 VKBRIDGE_BC_TRANSCODE=0 MBSHIM_AFRC=4"
+          SPVPERF="VKBRIDGE_SPV_PERF=1"
+          echo 'variant base ""' >> l5.sh
+          echo "variant safe \"$SAFE\"" >> l5.sh
+          echo "variant fast \"$FAST\"" >> l5.sh
+          echo "variant turnip_spvperf \"$SPVPERF\"" >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish
+        run: |
+          tar czf "$PACK_NAME-source-$GITHUB_RUN_NUMBER.tar.gz" --exclude=.git \
+            mb shim.cpp placed.h NOTICE.txt LICENSE.txt stable/.github labrepo/.github
+          gh release create "new-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+            "$PACK_NAME"-*.zip "$PACK_NAME"-source-*.tar.gz NOTICE.txt LICENSE.txt \
+            --prerelease --repo "$GITHUB_REPOSITORY" --title "New source test $GITHUB_RUN_NUMBER" \
+            --notes "Experimental build, untested on device. Compare base vs turnip_spvperf in the same scene; the SPIR-V pass only keeps validated outputs that reduce module size."
