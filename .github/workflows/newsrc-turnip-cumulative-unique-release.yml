@@ -1,0 +1,142 @@
+name: New source Turnip deep path
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/newsrc-turnip-deep.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PACK_NAME: AToolsBridge-turnip-stack
+      PACK_AUTHOR: Unofficial community build
+      PACK_TEXT: "Unofficial modified build with MaliBridge by ASEbrahim at its core - https://github.com/ASEbrahim/MaliBridge (GPL-3.0-or-later)"
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+      LAB: ${{ github.repository_owner }}/malizip-lab
+    steps:
+      - name: Load recipes
+        run: |
+          git clone --depth 1 "https://github.com/$LAB.git" labrepo
+          take() {
+            NAME="$2" yq -r '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              "labrepo/.github/workflows/$1" > "$3"
+            test -s "$3" || { echo "Step not found in $1: $2"; exit 1; }
+          }
+          take lab.yml "Load stable recipe" l1.sh
+          take lab.yml "Add overlap and merge" l2.sh
+          take lab.yml "Add switches" l3.sh
+          take lab.yml "Build base" l4.sh
+          take lab.yml "Build experiments" l5.sh
+          take hitch.yml "Add limit and hitch log" h1.sh
+          take afrc.yml "Add AFRC" a1.sh
+          bash -e l1.sh
+
+      - name: Get new source (release + layer)
+        run: |
+          SHA=721b07554100d719b79a8929b1ee2237172e7998
+          TAR=MaliBridge-v0.5.8-bridge-source.tar.gz
+          gh release download v0.5.9 -R "$REPO" -p "$TAR" --clobber
+          echo "efae91e6ba7a0dd093c9c7c7682b08f072d1fca16b3431018de2d1bfddeb99a1  $TAR" | sha256sum -c -
+          mkdir mb && tar -xzf "$TAR" -C mb --strip-components=1
+          git init -q old
+          git -C old fetch -q --depth 1 "https://github.com/$REPO.git" "$SHA"
+          git -C old checkout -q FETCH_HEAD
+          cp -r old/layer mb/
+          echo 'enable_language(CXX)' >> mb/CMakeLists.txt
+          sed -n '/^file(GLOB LAYER_SOURCES/,/^set(LAYER_JSON_PATH/{/^set(LAYER_JSON_PATH/!p}' old/CMakeLists.txt >> mb/CMakeLists.txt
+          echo "REF=v0.5.8" >> "$GITHUB_ENV"
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+
+      - name: Build upstream layer
+        run: bash -e s2.sh
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+          bash -e h1.sh
+          bash -e a1.sh
+
+      - name: Turn off the hitch log
+        run: |
+          python3 - <<'EOF'
+          s = open("placed.h").read()
+          assert s.count("hitchTick();") == 1, "hitch call not found"
+          open("placed.h", "w").write(s.replace("hitchTick();", "C[cFrames]++;"))
+          EOF
+
+      - name: Write notice
+        run: |
+          {
+            echo "$PACK_NAME is an unofficial, modified build with MaliBridge at its core."
+            echo "It is not an official MaliBridge release and is not made or endorsed by its author."
+            echo "MaliBridge by ASEbrahim - https://github.com/ASEbrahim/MaliBridge"
+            echo "Built from the v0.5.8 source release with layer/ from commit $SHA."
+            echo "Changes: layer combined with the newer source, adrenotools packaging, driver shim tuning."
+            echo "Licence: GPL-3.0-or-later. Source is attached to the release."
+            if [ -f mb/NOTICE ]; then cat mb/NOTICE; fi
+          } > NOTICE.txt
+          cp mb/LICENSE LICENSE.txt
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build packages
+        run: |
+          sed -i -e '/^variant [a-z]/d' \
+            -e "s/LAB-/$PACK_NAME-/g" \
+            -e 's/\.driverVersion=\$n/& | .author=env.PACK_AUTHOR | .description=env.PACK_TEXT/' \
+            -e 's/^\( *\)cp -r out exp$/&\n\1cp NOTICE.txt exp\//' l5.sh
+          SAFE="MBSHIM_OVERLAP=1 MBSHIM_MERGE=1"
+          FAST="$SAFE MBSHIM_LIMIT=1 VKBRIDGE_BC_TRANSCODE=0 MBSHIM_AFRC=4"
+          echo 'variant base ""' >> l5.sh
+          echo "variant safe \"$SAFE\"" >> l5.sh
+          echo "variant fast \"$FAST\"" >> l5.sh
+          # Preserve prior candidates as isolated variants; all performance variants retain AFRC=4.
+          LAZY="$FAST VKBRIDGE_LAZY_PIPES=1"
+          LAZY_NEW="$LAZY VKBRIDGE_LAZY_NEW=2"
+          CBPOOL="$FAST VKBRIDGE_CBPOOL=1"
+          TURNIP_STACK="$LAZY_NEW VKBRIDGE_ASYNC_COMPILE=3"
+          echo "variant fast_lazy \"$LAZY\"" >> l5.sh
+          echo "variant fast_lazy_new \"$LAZY_NEW\"" >> l5.sh
+          echo "variant fast_cbpool \"$CBPOOL\"" >> l5.sh
+          echo "variant turnip_stack \"$TURNIP_STACK\"" >> l5.sh
+          # Client-side exact-repeat bind elimination; state invalidations are tracked in bindskip.c.
+          BINDSKIP="$FAST VKBRIDGE_SKIP_REDUNDANT_BINDS=1"
+          BINDSKIP_CBPOOL="$BINDSKIP VKBRIDGE_CBPOOL=1"
+          echo "variant fast_bindskip \"$BINDSKIP\"" >> l5.sh
+          echo "variant fast_bindskip_cbpool \"$BINDSKIP_CBPOOL\"" >> l5.sh
+          # Deeper hot-path candidates; switches are confirmed in the bundled v0.5.8 source.
+          HOTPATH="$BINDSKIP VKBRIDGE_BIND_FASTPATH=1 VKBRIDGE_PERCALL_GATING=1 VKBRIDGE_DESC_BATCH=1 VKBRIDGE_ASYNC_ACQUIRE=1 VKBRIDGE_PRESENT_RELEASE_THREAD=1"
+          ALLOC="$FAST VKBRIDGE_LARGEBLOCK_CACHE=1 VKBRIDGE_LARGEBLOCK_CACHE_COUNT=64 VKBRIDGE_LARGEBLOCK_CACHE_KB=256"
+          HOTPATH_ALLOC="$HOTPATH VKBRIDGE_LARGEBLOCK_CACHE=1 VKBRIDGE_LARGEBLOCK_CACHE_COUNT=64 VKBRIDGE_LARGEBLOCK_CACHE_KB=256"
+          echo "variant fast_turnip_hotpath \"$HOTPATH\"" >> l5.sh
+          echo "variant fast_largeblock_cache \"$ALLOC\"" >> l5.sh
+          echo "variant fast_turnip_full \"$HOTPATH_ALLOC\"" >> l5.sh
+          # Cumulative: never remove earlier candidates; add command-pool lifetime experiments.
+          CMDPOOL_TRIM="$FAST VKBRIDGE_CMDPOOL_TRIM=1 VKBRIDGE_CMDPOOL_TRIM_IDLE_MS=3000"
+          CMDPOOL_RELEASE="$CMDPOOL_TRIM VKBRIDGE_CMDPOOL_RESET_RELEASE=1"
+          CMDPOOL_VKD3D="$CMDPOOL_TRIM VKBRIDGE_CMDPOOL_RESET_RELEASE=vkd3d"
+          echo "variant fast_cmdpool_trim \"$CMDPOOL_TRIM\"" >> l5.sh
+          echo "variant fast_cmdpool_release \"$CMDPOOL_RELEASE\"" >> l5.sh
+          echo "variant fast_cmdpool_vkd3d \"$CMDPOOL_VKD3D\"" >> l5.sh
+          # Keep async mode 3; add mode 1 as a separate diagnostic candidate (may skip late draws).
+          ASYNC1="$HOTPATH VKBRIDGE_ASYNC_COMPILE=1"
+          echo "variant fast_turnip_async1 \"$ASYNC1\"" >> l5.sh
+          bash -e l5.sh
+
+      - name: Publish (globally unique release)
+        run: |
+          tar czf "$PACK_NAME-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz" --exclude=.git \
+            mb shim.cpp placed.h NOTICE.txt LICENSE.txt stable/.github labrepo/.github
+          TAG="mb-exp-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          TITLE="MaliBridge experiment $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          gh release create "$TAG" \
+            "$PACK_NAME"-*.zip "$PACK_NAME"-source-"$GITHUB_RUN_ID"-"$GITHUB_RUN_ATTEMPT".tar.gz NOTICE.txt LICENSE.txt \
+            --prerelease --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
+            --notes "Cumulative experiment. Retains every previous candidate and adds the current command-pool and async-compile candidates. Release tag is unique across workflows and reruns. Device performance remains unverified; compare identical scenes and frame-time traces."
