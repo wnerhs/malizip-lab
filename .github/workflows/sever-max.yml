@@ -1,0 +1,273 @@
+name: MaliBridge Server MAX
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/server-max.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ASEbrahim/MaliBridge
+      STABLE: ${{ github.repository_owner }}/malizip
+      LAB: ${{ github.repository_owner }}/malizip-lab
+      PACK_NAME: AToolsBridge-max
+      PACK_AUTHOR: Unofficial community build
+      PACK_TEXT: "MaliBridge 0.5.8 server MAX ThinLTO experiment"
+
+    steps:
+      - name: Load recipes
+        run: |
+          git clone --depth 1 "https://github.com/$LAB.git" labrepo
+
+          take() {
+            NAME="$2" yq -r \
+              '.jobs.build.steps[] | select(.name == strenv(NAME)) | .run' \
+              "labrepo/.github/workflows/$1" > "$3"
+            test -s "$3" || {
+              echo "Missing recipe: $1 / $2"
+              exit 1
+            }
+          }
+
+          take lab.yml "Load stable recipe" l1.sh
+          take lab.yml "Add overlap and merge" l2.sh
+          take lab.yml "Add switches" l3.sh
+          take lab.yml "Build base" l4.sh
+          take lab.yml "Build experiments" l5.sh
+          take hitch.yml "Add limit and hitch log" h1.sh
+          take afrc.yml "Add AFRC" a1.sh
+
+          bash -e l1.sh
+
+      - name: Get 0.5.8 source and layer
+        run: |
+          set -e
+
+          SHA=721b07554100d719b79a8929b1ee2237172e7998
+          TAR=MaliBridge-v0.5.8-bridge-source.tar.gz
+
+          gh release download v0.5.9 \
+            -R "$REPO" -p "$TAR" --clobber
+
+          echo "efae91e6ba7a0dd093c9c7c7682b08f072d1fca16b3431018de2d1bfddeb99a1 $TAR" \
+            | sha256sum -c -
+
+          mkdir mb
+          tar -xzf "$TAR" -C mb --strip-components=1
+
+          git init -q old
+          git -C old fetch -q --depth 1 \
+            "https://github.com/$REPO.git" "$SHA"
+          git -C old checkout -q FETCH_HEAD
+
+          cp -r old/layer mb/
+
+          echo 'enable_language(CXX)' >> mb/CMakeLists.txt
+
+          sed -n \
+            '/^file(GLOB LAYER_SOURCES/,/^set(LAYER_JSON_PATH/{/^set(LAYER_JSON_PATH/!p}' \
+            old/CMakeLists.txt >> mb/CMakeLists.txt
+
+          echo "REF=v0.5.8" >> "$GITHUB_ENV"
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+
+          mkdir -p audit
+
+      - name: Audit upstream server and layer differences
+        run: |
+          set -e
+
+          diff -u mb/CMakeLists.txt old/CMakeLists.txt \
+            > audit/cmake-upstream-diff.txt || true
+
+          grep -RInE 'VKB_LAYER|VKB_JNI' \
+            mb/server mb/common mb/layer \
+            > audit/server-layer-conditionals.txt || true
+
+          grep -RInE \
+            'target_compile_options|target_link_options|compile_definitions|SERVER_SOURCES' \
+            mb/CMakeLists.txt old/CMakeLists.txt \
+            > audit/cmake-server-settings.txt || true
+
+      - name: Apply server MAX optimization
+        run: |
+          set -e
+
+          cat >> mb/CMakeLists.txt <<'EOF'
+
+          # SERVER MAX:
+          # SERVER_SOURCES are included in VkLayer_malibridge_compat.
+          # Release already supplies -O3; add ThinLTO and section GC.
+
+          set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+          target_compile_options(VkLayer_malibridge_compat PRIVATE
+              -flto=thin
+              -ffunction-sections
+              -fdata-sections
+          )
+
+          target_link_options(VkLayer_malibridge_compat PRIVATE
+              -flto=thin
+              -Wl,--gc-sections
+              -Wl,--icf=safe
+          )
+          EOF
+
+      - name: Build upstream layer
+        run: bash -e s2.sh
+
+      - name: Verify server compilation
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          import json
+
+          p = "build/compile_commands.json"
+          db = json.load(open(p))
+
+          def command(x):
+              return x.get("command") or " ".join(x.get("arguments", []))
+
+          rows = [
+              x for x in db
+              if "/server/" in x["file"]
+              and "-DVKB_LAYER" in command(x)
+          ]
+
+          assert rows, "No server sources compiled with VKB_LAYER"
+
+          missing = [
+              x["file"] for x in rows
+              if "-flto=thin" not in command(x)
+          ]
+
+          assert not missing, "ThinLTO missing: " + str(missing)
+
+          print("Server sources compiled:", len(rows))
+          print("VKB_LAYER: confirmed")
+          print("ThinLTO: confirmed")
+
+          if not all("-O3" in command(x) for x in rows):
+              print("WARNING: inspect Release optimization flags")
+
+          with open("audit/server-compile-report.txt", "w") as f:
+              for x in rows:
+                  f.write(x["file"] + "\n")
+                  f.write(command(x) + "\n\n")
+          PY
+
+      - name: Write shim
+        run: |
+          bash -e s3.sh
+          bash -e s4.sh
+          bash -e l2.sh
+          bash -e l3.sh
+          bash -e h1.sh
+          bash -e a1.sh
+
+      - name: Disable hitch timing overhead
+        run: |
+          python3 - <<'PY'
+          p = "placed.h"
+          s = open(p).read()
+
+          assert s.count("hitchTick();") == 1
+
+          open(p, "w").write(
+              s.replace("hitchTick();", "C[cFrames]++;")
+          )
+          PY
+
+      - name: Write notice
+        run: |
+          {
+            echo "$PACK_NAME is an unofficial modified MaliBridge build."
+            echo "Based on MaliBridge v0.5.8 source."
+            echo "Layer source: $SHA"
+            echo "Server: ThinLTO, Release O3."
+            echo "Shim: O3, ThinLTO, section GC, safe ICF."
+            echo "Existing OVERLAP, MERGE, LIMIT and AFRC optimizations retained."
+            echo "GPL-3.0-or-later."
+
+            if [ -f mb/NOTICE ]; then
+              cat mb/NOTICE
+            fi
+          } > NOTICE.txt
+
+          cp mb/LICENSE LICENSE.txt
+
+      - name: Build base
+        run: bash -e l4.sh
+
+      - name: Build MAX packages
+        run: |
+          set -e
+
+          sed -i \
+            -e '/^variant [a-z]/d' \
+            -e "s/LAB-/$PACK_NAME-/g" \
+            -e 's/\.driverVersion=\$n/& | .author=env.PACK_AUTHOR | .description=env.PACK_TEXT/' \
+            -e 's/^\( *\)cp -r out exp$/&\n\1cp NOTICE.txt exp\//' \
+            l5.sh
+
+          # Existing shim uses O2. Replace it with O3 + ThinLTO.
+          python3 - <<'PY'
+          p = "l5.sh"
+          s = open(p).read()
+
+          assert s.count("-O2 -fPIC -shared") == 1
+
+          s = s.replace(
+              "-O2 -fPIC -shared",
+              "-O3 -flto=thin -ffunction-sections -fdata-sections -fPIC -shared"
+          )
+
+          assert s.count("-Wl,-z,max-page-size=16384") == 1
+
+          s = s.replace(
+              "-Wl,-z,max-page-size=16384",
+              "-Wl,-z,max-page-size=16384 "
+              "-Wl,--gc-sections -Wl,--icf=safe -flto=thin"
+          )
+
+          open(p, "w").write(s)
+          PY
+
+          SAFE="MBSHIM_OVERLAP=1 MBSHIM_MERGE=1"
+
+          FAST="$SAFE MBSHIM_LIMIT=1 VKBRIDGE_BC_TRANSCODE=0 MBSHIM_AFRC=4"
+
+          echo 'variant base ""' >> l5.sh
+          echo "variant safe \"$SAFE\"" >> l5.sh
+          echo "variant fast \"$FAST\"" >> l5.sh
+
+          bash -e l5.sh
+
+      - name: Publish MAX
+        run: |
+          set -e
+
+          tar czf "$PACK_NAME-source-$GITHUB_RUN_NUMBER.tar.gz" \
+            --exclude=.git \
+            mb shim.cpp placed.h NOTICE.txt LICENSE.txt \
+            stable/.github labrepo/.github audit
+
+          gh release create \
+            "server-max-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+            "$PACK_NAME"-*.zip \
+            "$PACK_NAME-source-"*.tar.gz \
+            NOTICE.txt LICENSE.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "MaliBridge Server MAX $GITHUB_RUN_NUMBER" \
+            --notes "0.5.8 server + 721b075 layer + ThinLTO + O3 shim + existing fast tuning. Experimental."
