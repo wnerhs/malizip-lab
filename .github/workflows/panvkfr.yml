@@ -1,0 +1,237 @@
+name: PanVK G925 Frankenstein Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PANVK_JOBS: "2"
+      MESA_SHA: 5a07217f034b3e50d8c7c7794f97a2df1742613b
+      NDK_VERSION: 29.0.14206865
+      PROFILE: g925-v13-csf
+
+    steps:
+      - name: Checkout PanVK integration source
+        uses: actions/checkout@v4
+        with:
+          repository: zenithblue-oss/panvk-kbase-android
+          ref: main
+          path: panvk
+
+      - name: Record integration source identity
+        working-directory: panvk
+        run: |
+          set -eux
+          git rev-parse HEAD | tee ../integration-commit.txt
+          sha256sum sources.lock | tee ../sources-lock.sha256
+          python3 - <<'PY'
+          import json
+          d = json.load(open("sources.lock"))
+          assert d["mesaCommit"] == "5a07217f034b3e50d8c7c7794f97a2df1742613b"
+          print("Mesa source pin verified:", d["mesaCommit"])
+          print("Patch series:", d["patchSeriesId"])
+          PY
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git curl wget unzip zip \
+            pkg-config cmake python3 python3-pip \
+            python3-mako python3-packaging python3-yaml \
+            glslang-tools \
+            llvm-21 llvm-21-dev llvm-21-tools \
+            clang-21 libclang-21-dev \
+            libclc-21-dev libllvmspirvlib-21-dev \
+            libelf-dev zlib1g-dev libexpat1-dev \
+            libdrm-dev
+
+          pip3 install --break-system-packages \
+            "meson>=1.4.0" ninja mako packaging pyyaml
+
+      - name: Install Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install pinned NDK
+        run: |
+          sdkmanager "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Create G925 profile
+        working-directory: panvk
+        run: |
+          cat > profiles/g925-v13-csf.json <<'EOF'
+          {
+            "profile": "g925-v13-csf",
+            "gpu": "Immortalis-G925 MC12",
+            "gpuId": "0xd8300015",
+            "panArch": 13,
+            "frontend": "CSF",
+            "kernelInterface": "mali_kbase",
+            "node": "/dev/mali0",
+            "status": "G925 build target; runtime validation required"
+          }
+          EOF
+
+          python3 -m json.tool profiles/g925-v13-csf.json
+
+      - name: Fetch exact Mesa source
+        working-directory: panvk
+        run: |
+          set -eux
+          ./scripts/fetch-mesa.sh
+
+          git -C work/mesa worktree add \
+            --detach \
+            "$GITHUB_WORKSPACE/panvk/work/mesa-universal" \
+            "$MESA_SHA"
+
+          test "$(git -C work/mesa-universal rev-parse HEAD)" = "$MESA_SHA"
+
+      - name: Apply complete universal PanVK patch stack
+        working-directory: panvk
+        run: |
+          set -eux
+
+          ./scripts/prepare-rc5-tree.sh \
+            --mesa "$PWD/work/mesa-universal" \
+            --csf-max 233 \
+            --wip-max 0175 \
+            2>&1 | tee ../patch-application.log
+
+          git -C work/mesa-universal log \
+            --format='%H %s' > ../applied-patches.txt
+
+          git -C work/mesa-universal status --short \
+            > ../patched-tree-status.txt
+
+          grep -q "OK base=" ../patch-application.log
+
+      - name: Build Android dependencies
+        working-directory: panvk
+        run: |
+          set -eux
+          ./scripts/build-android-deps.sh \
+            --api 29 \
+            --ndk "$ANDROID_NDK_ROOT"
+
+      - name: Build G925 universal PanVK
+        working-directory: panvk
+        run: |
+          set -eux
+
+          MESA="$PWD/work/mesa-universal" \
+          PANVK_JOBS="$PANVK_JOBS" \
+          ./scripts/build-android.sh \
+            --profile "$PROFILE" \
+            --api 29 \
+            --ndk "$ANDROID_NDK_ROOT" \
+            2>&1 | tee ../panvk-build.log
+
+          test -s "dist/android-$PROFILE/libvulkan_panfrost.so"
+
+      - name: Static binary validation
+        working-directory: panvk
+        run: |
+          set -eux
+
+          SO="dist/android-$PROFILE/libvulkan_panfrost.so"
+
+          ./scripts/validate-binary.sh --abi android "$SO" \
+            2>&1 | tee ../binary-validation.log
+
+          file "$SO"
+          readelf -h "$SO"
+          readelf -d "$SO"
+          sha256sum "$SO" | tee ../driver.sha256
+
+      - name: Audit JimVulkan source differences
+        run: |
+          set -eux
+
+          git clone --depth 1 \
+            https://github.com/JimVulkan/mali-panvk.git \
+            panvk-jim-reference
+
+          {
+            echo "=== JimVulkan source identity ==="
+            git -C panvk-jim-reference rev-parse HEAD
+
+            echo "=== Panfrost source differences ==="
+            diff -qr \
+              panvk/work/mesa-universal/src/panfrost \
+              panvk-jim-reference/src/panfrost || true
+
+            echo "=== PanVK-specific source differences ==="
+            diff -qr \
+              panvk/work/mesa-universal/src/panfrost/vulkan \
+              panvk-jim-reference/src/panfrost/vulkan || true
+          } > jim-reference-diff.txt
+
+      - name: Create build manifest
+        run: |
+          set -eux
+
+          {
+            echo "TARGET=Immortalis-G925-MC12"
+            echo "GPU_ID=0xd8300015"
+            echo "PAN_ARCH=13"
+            echo "FRONTEND=CSF"
+            echo "MESA_BASE=$MESA_SHA"
+            echo "PANVK_COMMIT=$(cat integration-commit.txt)"
+            echo "NDK=$NDK_VERSION"
+            echo "PROFILE=$PROFILE"
+            echo "PATCH_LEVEL=$(git -C panvk/work/mesa-universal rev-parse --short HEAD)"
+            echo "DRIVER_SHA256=$(cut -d' ' -f1 driver.sha256)"
+            echo "BUILD_STATUS=STATIC_VALIDATION_PASSED"
+            echo "DEVICE_VALIDATION=NOT_YET_RUN"
+          } > build-manifest.txt
+
+      - name: Package all launcher variants
+        working-directory: panvk
+        run: |
+          set -eux
+
+          ./scripts/package-launcher-zips.sh \
+            --so "dist/android-$PROFILE/libvulkan_panfrost.so" \
+            --version v0.1.0-g925-frankenstein \
+            --tag "$PROFILE" \
+            --mesa-sha "$MESA_SHA" \
+            --outdir dist/launchers
+
+          ls -lh dist/launchers/*.zip
+          test "$(find dist/launchers -maxdepth 1 -name '*.zip' | wc -l)" -eq 6
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanVK-G925-Frankenstein
+          path: |
+            panvk/dist/launchers/*.zip
+            panvk/dist/android-g925-v13-csf/libvulkan_panfrost.so
+            *.log
+            *.txt
+          if-no-files-found: error
+
+      - name: Publish prerelease
+        run: |
+          set -eux
+
+          gh release create \
+            "g925-frankenstein-$GITHUB_RUN_NUMBER" \
+            panvk/dist/launchers/*.zip \
+            build-manifest.txt \
+            patch-application.log \
+            applied-patches.txt \
+            jim-reference-diff.txt \
+            driver.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PanVK G925 Frankenstein Build $GITHUB_RUN_NUMBER" \
+            --prerelease \
+            --notes "Universal PanVK Kbase integration build for Immortalis-G925 v13 CSF. Static validation required. Device performance and runtime validation are pending."
