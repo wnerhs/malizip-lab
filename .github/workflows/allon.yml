@@ -1,0 +1,65 @@
+name: All switches on
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/allon.yml]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE_TAG: new-1-1
+      BASE_TAR: AToolsBridge-new-source-1.tar.gz
+    steps:
+      - name: Get the released source
+        run: |
+          gh release download "$BASE_TAG" -R "${{ github.repository_owner }}/malizip" -p "$BASE_TAR"
+          tar xzf "$BASE_TAR"
+          test -f mb/layer/layer.cpp && test -f shim.cpp && test -f placed.h
+
+      - name: Build
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cmake -S mb -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384
+          cmake --build build --target VkLayer_malibridge_compat -j "$(nproc)"
+          LAYER=$(find build -name '*VkLayer_malibridge_compat.so' | head -n 1)
+          INC=$(dirname "$(dirname "$(find "$PWD/mb" -path '*/vulkan/vk_layer.h' | head -n 1)")")
+
+          SAFE="MBSHIM_OVERLAP=1 MBSHIM_MERGE=1 MBSHIM_LIMIT=1 VKBRIDGE_BC_TRANSCODE=0"
+          EXTRA="VKBRIDGE_BC_FAST=1 VKBRIDGE_BIND_FASTPATH=1"
+
+          echo "allon build: same source, extra switches set at build time (see allon.yml)." >> NOTICE.txt
+
+          variant() {
+            rm -rf out && mkdir out
+            cp "$LAYER" out/libVkLayer_malibridge_compat.so
+            "$BIN/clang++" --target=aarch64-linux-android26 -std=c++17 -O2 -fPIC -shared \
+              -fvisibility=hidden -static-libstdc++ -Wl,-z,max-page-size=16384 \
+              -Wl,-soname,libvulkan_malibridge.so -I"$INC" "-DMB_ENV=\"$2\"" \
+              shim.cpp -o out/libvulkan_malibridge.so -llog -ldl
+            "$BIN/llvm-strip" --strip-unneeded out/*.so
+            jq -n --arg n "AToolsBridge-$1-b$GITHUB_RUN_NUMBER" '{schemaVersion:1, name:$n,
+              description:"Unofficial modified build based on MaliBridge by ASEbrahim (GPL-3.0-or-later)",
+              author:"Unofficial community build", packageVersion:"1", vendor:"ARM",
+              driverVersion:$n, minApi:28, libraryName:"libvulkan_malibridge.so"}' > out/meta.json
+            cp NOTICE.txt out/
+            (cd out && zip -9 "../AToolsBridge-$1-b$GITHUB_RUN_NUMBER.zip" ./*)
+          }
+          variant allon "$SAFE $EXTRA MBSHIM_AFRC=4"
+          variant allon-noafrc "$SAFE $EXTRA"
+
+      - name: Publish
+        run: |
+          tar czf "AToolsBridge-allon-source-b$GITHUB_RUN_NUMBER.tar.gz" mb shim.cpp placed.h NOTICE.txt LICENSE.txt
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/allon.yml" -o allon.yml
+          gh release create "allon-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" AToolsBridge-allon*.zip \
+            "AToolsBridge-allon-source-b$GITHUB_RUN_NUMBER.tar.gz" allon.yml NOTICE.txt LICENSE.txt \
+            --prerelease --repo "$GITHUB_REPOSITORY" --title "All switches on $GITHUB_RUN_NUMBER" \
+            --notes "Untested test build. allon includes AFRC (slightly lossy); allon-noafrc does not."
